@@ -5,7 +5,7 @@ export const amazonOrigin = 'https://www.amazon.com.br';
 export const placeOrder = '#submitOrderButtonId input[data-testid="SPC_selectPlaceOrder"]';
 export const placePix = placeOrder;
 export const copyPix = '[data-testid="Upx-Prepare-PrimaryButton"] button';
-export const cartLine = '.sc-list-item[data-asin][data-itemid]';
+export const cartLine = '#sc-active-cart .sc-list-item[data-asin][data-itemid]:not(#sc-saved-cart *, #sc-secondary-list *)';
 
 export function cents(text) {
   const amounts = [...String(text ?? '').matchAll(/(-\s*)?R\$\s*(\d[\d.]*),(\d{2})/g)];
@@ -40,7 +40,7 @@ export function createAmazonCheckoutParser(projectRoot) {
     cart(html) {
       const $ = load(html);
       return {
-        ready: $('#sc-active-cart, #sc-buy-box, #sc-your-amazon-cart-is-empty').length > 0,
+        ready: $('#sc-active-cart, #sc-your-amazon-cart-is-empty').length > 0,
         lines: $(cartLine).toArray().map(element => {
           const row = $(element);
           const price = row.attr('data-displayprice') ?? '';

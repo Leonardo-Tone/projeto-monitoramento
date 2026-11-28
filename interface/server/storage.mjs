@@ -1,26 +1,96 @@
-import { mkdir, readFile, writeFile, rename, open, unlink, stat } from 'node:fs/promises';
+import { mkdir, readFile, rename, open, unlink, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { processOwnerAlive } from './process-owner.mjs';
+import { productInput } from './model.mjs';
 
-export async function loadRegistry(directory) {
-  await mkdir(directory,{recursive:true});
-  try {
-    const registry=JSON.parse(await readFile(join(directory,'registry.json'),'utf8'));
-    if(registry.schemaVersion!==1||!Array.isArray(registry.products)) throw new Error('Formato do cadastro incompatível.');
-    return registry;
-  } catch(e) {if(e.code==='ENOENT') return {schemaVersion:1,products:[]};throw e;}
+function parseRegistry(serialized) {
+  const registry = JSON.parse(serialized);
+  if (registry?.schemaVersion !== 1 || !Array.isArray(registry.products)) {
+    throw new Error('Formato do cadastro incompatível.');
+  }
+  const ids = new Set();
+  const identities = new Set();
+  const counts = { amazon: 0, ml: 0 };
+  for (const product of registry.products) {
+    const validated = productInput(product, product);
+    const identity = validated.store + ':' + validated.code;
+    if (product.store !== validated.store || typeof product.id !== 'string' ||
+        ids.has(product.id) || identities.has(identity) || ++counts[validated.store] > 10) {
+      throw new Error('Cadastro persistido inválido.');
+    }
+    ids.add(product.id);
+    identities.add(identity);
+  }
+  return registry;
 }
+
+async function readRegistry(path) {
+  let serialized;
+  try {
+    serialized = await readFile(path, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return {};
+    throw error;
+  }
+  try {
+    return { registry: parseRegistry(serialized), serialized };
+  } catch {
+    return { corrupted: true };
+  }
+}
+
+async function writeRegistry(directory, filename, serialized) {
+  const temporary = join(directory, `registry.tmp-${randomUUID()}`);
+  try {
+    const handle = await open(temporary, 'wx');
+    try {
+      await handle.writeFile(serialized, 'utf8');
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await rename(temporary, join(directory, filename));
+  } finally {
+    await unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error; });
+  }
+}
+
+export async function loadRegistry(directory, { onRecovery = () => {} } = {}) {
+  await mkdir(directory, { recursive: true });
+  const path = join(directory, 'registry.json');
+  const current = await readRegistry(path);
+  if (current.registry) return current.registry;
+
+  const backup = await readRegistry(join(directory, 'registry.bak.json'));
+  if (current.corrupted) {
+    await rename(path, join(directory, `registry.json.corrupted-${Date.now()}-${randomUUID()}`));
+  }
+  if (backup.registry) {
+    await writeRegistry(directory, 'registry.json', backup.serialized);
+    onRecovery();
+    return backup.registry;
+  }
+  if (current.corrupted || backup.corrupted) onRecovery();
+  return { schemaVersion: 1, products: [] };
+}
+
 export function registryWriter(directory) {
-  let queue=Promise.resolve();
-  return registry=>{
-    const serialized=JSON.stringify(registry,null,2);
-    const work=async()=>{
-      const temporary=join(directory,`registry.tmp-${randomUUID()}`);
-      try { await writeFile(temporary,serialized,'utf8');await rename(temporary,join(directory,'registry.json')); }
-      finally {await unlink(temporary).catch(e=>{if(e.code!=='ENOENT')throw e;});}
+  let queue = Promise.resolve();
+  return async (registry, { resetBackup = false } = {}) => {
+    const serialized = JSON.stringify(registry, null, 2);
+    const next = parseRegistry(serialized);
+    const work = async () => {
+      const current = await readRegistry(join(directory, 'registry.json'));
+      const previous = current.registry ? current : await readRegistry(join(directory, 'registry.bak.json'));
+      const backup = !resetBackup && previous.registry?.ownerUserId === next.ownerUserId
+        ? previous.serialized ?? serialized : serialized;
+      await writeRegistry(directory, 'registry.bak.json', backup);
+      await writeRegistry(directory, 'registry.json', serialized);
     };
-    const pending=queue.then(work);queue=pending.catch(()=>{});return pending;
+    const pending = queue.then(work);
+    queue = pending.catch(() => {});
+    return pending;
   };
 }
 export async function lockService(directory,{isAlive=processOwnerAlive}={}) {

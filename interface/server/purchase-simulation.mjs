@@ -140,6 +140,9 @@ async function runAmazonSimulation({ projectRoot, payment, amazonFlow = 'random'
         <input type="button" name="proceedToRetailCheckout" value="Fechar pedido" onclick="${actionJs('proceed-checkout')}.then(()=>{location.href='/checkout/p/p-${orderId}/${chosenFlow === 'A' ? 'pay' : 'spc'}';})">
       </div>
     </div></div>
+    <div id="sc-saved-cart">
+      <div class="sc-list-item" data-asin="${item.itemId}" data-itemid="cart-saved">Salvo para mais tarde</div>
+    </div>
   </body></html>`;
 
   const shoppingWallHtml = () => `<!doctype html><html><head><title>Amazon.com.br</title></head><body>
