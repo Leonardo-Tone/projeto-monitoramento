@@ -2,6 +2,7 @@
 
 ## P1 · Blindar persistência local do `registry.json` contra corrupção (bytes zerados)
 
+- **Status:** Implementado.
 - **Registrado em:** 2026-11-28
 - **Arquivo afetado:** `interface/server/storage.mjs` (`loadRegistry` e `registryWriter`)
 - **Problema observado:**
@@ -17,6 +18,7 @@
 
 ## P1 · Ignorar itens de "Salvos para mais tarde" (`#sc-saved-cart`) ao ler o carrinho da Amazon
 
+- **Status:** Implementado.
 - **Registrado em:** 2026-11-28
 - **Arquivos afetados:** `interface/server/amazon-checkout.mjs` (`cartLine`, `parser.cart`), `interface/server/amazon-purchase.mjs`, `interface/server/purchase-simulation.mjs`
 - **Problema observado:**
@@ -27,6 +29,7 @@
 
 ## P2 · Detectar automaticamente a plataforma (Amazon / Mercado Livre) pelo link ao adicionar produto
 
+- **Status:** Implementado.
 - **Registrado em:** 2026-11-28
 - **Arquivos afetados:** `interface/app.js`, `interface/index.html`, `interface/server/model.mjs`
 - **Problema observado:**

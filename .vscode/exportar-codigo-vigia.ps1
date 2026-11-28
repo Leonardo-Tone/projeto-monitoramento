@@ -20,7 +20,7 @@ New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 # Escopo do projeto. Inclui automaticamente scripts/testes/patches adicionais
 # localizados nestes componentes, mesmo que nao tenham sido vistos antes.
 $Sources = @(
-    'interface\app.js', 'interface\cards.js', 'interface\index.html',
+    'interface\app.js', 'interface\cards.js', 'interface\product-store.js', 'interface\index.html',
     'interface\styles.css', 'interface\INICIAR-PAINEL.cmd', 'interface\launch.mjs',
     'interface\panel-api.mjs', 'interface\server.mjs', 'interface\package.json',
     'interface\server',

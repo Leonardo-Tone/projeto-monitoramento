@@ -57,6 +57,23 @@ test('catalog identity honors selected item, prevents unrelated hosts and missin
   assert.throws(()=>productIdentity('http://www.amazon.com.br/dp/B000000001','amazon'));
   assert.throws(()=>productIdentity('https://user:secret@www.amazon.com.br/dp/B000000001','amazon'));
 });
+test('product registration infers the store from either link and rejects unsupported hosts',async()=>{
+  const dataDirectory=await mkdtemp(join(tmpdir(),'vigia-store-'));
+  const app=await createApplication({dataDirectory,vpsUrl:''});
+  try {
+    const amazonUrl=item().url;
+    const mlUrl=item(1,'ml').url;
+    await app.service.add({url:amazonUrl});
+    await app.service.add({url:mlUrl,expectedSellerId:'123'});
+    const persisted=JSON.parse(await readFile(join(dataDirectory,'registry.json'),'utf8'));
+    assert.deepEqual(persisted.products.map(product=>[product.store,product.expectedSellerId]),[['amazon',null],['ml','123']]);
+    await assert.rejects(app.service.add({url:'https://www.amazon.com.br.example.test/dp/B000000001'}),/Amazon Brasil ou do Mercado Livre Brasil/);
+    await assert.rejects(app.service.add({url:amazonUrl,store:'ml'}),/Mercado Livre Brasil/);
+  } finally {
+    await app.close();
+    await rm(dataDirectory,{recursive:true,force:true});
+  }
+});
 test('last successful read survives errors; attempt time is separate',()=>{
   const p=productInput(item());
   applyObservation(p,{at:'2026-11-05T13:00:00.000Z',price:99,available:true,seller:'Loja',delivery:'Amazon'});

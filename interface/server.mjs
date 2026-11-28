@@ -99,14 +99,13 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
   const unlock=await lockService(dataDirectory);
   let heartbeatTimer=null;
   try {
-    const registry=await loadRegistry(dataDirectory);
-    const ids=new Set();const identities=new Set();const counts={amazon:0,ml:0};
-    for(const p of registry.products){
-      const validated=productInput(p,p);const key=validated.store+':'+validated.code;
-      if(typeof p.id!=='string'||ids.has(p.id)||identities.has(key)||++counts[p.store]>10)throw new Error('Cadastro persistido inválido. Os arquivos foram preservados.');
-      ids.add(p.id);identities.add(key);
-    }
+    let registryRecovered=false;
+    const registry=await loadRegistry(dataDirectory,{onRecovery:()=>{registryRecovered=true;}});
     const save=registryWriter(dataDirectory);
+    if(registryRecovered&&vpsUrl){
+      registry.needsRemoteRecovery=true;
+      await save(registry);
+    }
     let syncToVps=async()=>null;
     const service=new MonitoringService({registry,save,projectRoot:root,dataDirectory,adapters,loginOpener,notifier,purchaseRunner,onProductsDisarmed:()=>syncToVps().catch(()=>{})});
     const clearAccountLocalState=async()=>{
@@ -120,8 +119,9 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
       service.registry.notificationOutbox=[];
       service.registry.pendingProductEdits={};
       delete service.registry.ownerUserId;
+      delete service.registry.needsRemoteRecovery;
       service.shops={amazon:{status:'stopped',message:'Pronto para monitorar'},ml:{status:'stopped',message:'Pronto para monitorar'}};
-      await save(service.registry);
+      await save(service.registry,{resetBackup:true});
     };
     const handleSessionRevoked=async()=>{
       await service.stop();
@@ -146,8 +146,21 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
     const isServiceBusy=()=>Boolean(service.state().running||service.purchases.state().busy);
     const updater=new AutoUpdater({authClient,targetDirectory:updateTargetDirectory,currentVersion,onRestart,desktopMode,shouldDeferRestart:isServiceBusy});
     let lastAppliedRemoteUpdatedAt=null;
+    const recoverRemoteRegistry=async()=>{
+      const owner=authClient.session?.user?.id;
+      const remote=await authClient.pullUserData();
+      if(!remote||!registry.needsRemoteRecovery||authClient.session?.user?.id!==owner||isServiceBusy())return;
+      if(applyRemoteUserData(service,remote))lastAppliedRemoteUpdatedAt=remote.updatedAt??null;
+      delete registry.needsRemoteRecovery;
+      try {
+        await save(registry);
+      } catch(error) {
+        registry.needsRemoteRecovery=true;
+        throw error;
+      }
+    };
     syncToVps=async()=>{
-      if(!authClient.authenticated)return null;
+      if(!authClient.authenticated||registry.needsRemoteRecovery)return null;
       const products=service.registry.products.map(pickSyncProduct);
       const pushed=await authClient.pushUserData({products,settings:service.settings});
       if(pushed?.updatedAt)lastAppliedRemoteUpdatedAt=pushed.updatedAt;
@@ -164,17 +177,19 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
     if(authClient.authenticated&&!authClient.offlineMode){
       try {
         await ensureAccountOwner(authClient.session?.user?.id);
-        if(authClient.pendingSync||service.purchases.recoveredChanges){
-          await syncToVps();
-        }
-        const remote=await authClient.pullUserData();
-        if(remote?.exists){
-          if(applyRemoteUserData(service,remote)){
-            lastAppliedRemoteUpdatedAt=remote.updatedAt??null;
+        if(registry.needsRemoteRecovery){
+          await recoverRemoteRegistry();
+        } else {
+          if(authClient.pendingSync||service.purchases.recoveredChanges)await syncToVps();
+          const remote=await authClient.pullUserData();
+          if(remote?.exists){
+            if(applyRemoteUserData(service,remote)){
+              lastAppliedRemoteUpdatedAt=remote.updatedAt??null;
+              await save(service.registry);
+            }
+          } else {
             await save(service.registry);
           }
-        } else {
-          await save(service.registry);
         }
       } catch {}
       void updater.checkAndApply();
@@ -188,6 +203,10 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
           const hadPendingSync=authClient.pendingSync;
           const user=await authClient.verifySession().catch(()=>null);
           if(!user||authClient.offlineMode||!authClient.authenticated)return;
+          if(registry.needsRemoteRecovery){
+            if(!isServiceBusy())await recoverRemoteRegistry().catch(()=>{});
+            return;
+          }
           if(hadPendingSync||authClient.pendingSync){
             await syncToVps();
           }
@@ -237,7 +256,7 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
       pendingLocalStates.delete(matched);
       return true;
     };
-    const staticFiles=new Map([['/','index.html'],['/index.html','index.html'],['/styles.css','styles.css'],['/app.js','app.js'],['/cards.js','cards.js']]);
+    const staticFiles=new Map([['/','index.html'],['/index.html','index.html'],['/styles.css','styles.css'],['/app.js','app.js'],['/cards.js','cards.js'],['/product-store.js','product-store.js']]);
     const sanitizedState=()=>{
       const base=service.state();
       if(authClient.enabled&&!authClient.authenticated){
@@ -277,15 +296,19 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
           try {
             const user=await authClient.completeCallback(code);
             await ensureAccountOwner(user?.id);
-            const remote=await authClient.pullUserData();
-            if(remote?.exists){
-              if(applyRemoteUserData(service,remote)){
-                lastAppliedRemoteUpdatedAt=remote.updatedAt??null;
-                await save(service.registry);
-              }
+            if(registry.needsRemoteRecovery){
+              await recoverRemoteRegistry();
             } else {
-              await save(service.registry);
-              await syncToVps();
+              const remote=await authClient.pullUserData();
+              if(remote?.exists){
+                if(applyRemoteUserData(service,remote)){
+                  lastAppliedRemoteUpdatedAt=remote.updatedAt??null;
+                  await save(service.registry);
+                }
+              } else {
+                await save(service.registry);
+                await syncToVps();
+              }
             }
             void updater.checkAndApply();
             if(typeof onAuthComplete==='function'){try{onAuthComplete(user);}catch{}}
@@ -342,7 +365,9 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
         }
         if(authClient.enabled&&!authClient.authenticated)return json(401,{error:'Faça login com sua conta Google para continuar.'});
         if(req.method==='POST'&&url.pathname==='/api/auth/sync'){
-          await syncToVps();
+          if(registry.needsRemoteRecovery){
+            if(!isServiceBusy())await recoverRemoteRegistry();
+          }else await syncToVps();
           return json(200,{...sanitizedState(),auth:authClient.state(origin),update:updater.state(),apiVersion});
         }
         if(req.method==='POST'&&url.pathname==='/api/admin/allowlist'){

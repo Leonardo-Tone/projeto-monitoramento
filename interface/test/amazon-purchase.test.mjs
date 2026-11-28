@@ -27,8 +27,10 @@ const reviewHtml = '<div id="selected-payment-methods-list-container"><span id="
   summary('Total:', 'TOTAL_BEFORE_SPECIAL_PAYMENTS_TAX_INCLUSIVE', 'R$ 270,90') +
   '<div class="a-row a-color-success"><div class="a-column">Desc. forma pgto</div><div class="a-column"><span data-shimmer-target="ordertotals-amount">-R$ 13,55</span></div></div>' +
   summary('Total do pedido:', '', 'R$ 257,35');
-const cartHtml = '<div id="sc-buy-box"><div class="sc-list-item" data-asin="B0H3QKR97T" data-itemid="cart-1" data-isselected="1" data-quantity="1" data-outofstock="0" data-displayprice="270.90" data-encoded-offering="offer%2F1">' +
-  '<a href="/gp/help/seller/at-a-glance.html?seller=A1Z0XCS08FSLUJ">Midgard Toys</a></div></div>';
+const cartItemHtml = '<div class="sc-list-item" data-asin="B0H3QKR97T" data-itemid="cart-1" data-isselected="1" data-quantity="1" data-outofstock="0" data-displayprice="270.90" data-encoded-offering="offer%2F1">' +
+  '<a href="/gp/help/seller/at-a-glance.html?seller=A1Z0XCS08FSLUJ">Midgard Toys</a></div>';
+const savedCartHtml = '<div id="sc-saved-cart"><div class="sc-list-item" data-asin="B0H3QKR97T" data-itemid="cart-saved"></div></div>';
+const cartHtml = '<div id="sc-active-cart">' + cartItemHtml + '</div>' + savedCartHtml;
 const pixHtml = '<h2 data-testid="heading">Total a pagar: R$ 257,35</h2><svg data-testid="qr-code"></svg><div data-testid="Upx-Prepare-PrimaryButton"><button>Copiar código</button></div>';
 const settings = defaults();
 settings.amazon.purchase.enabled = true;
@@ -64,6 +66,11 @@ test('Amazon cart rejects a different offer token or another selected item', () 
   assert.equal(validateAmazonCart(cart, item, 'offer/1', 1).itemId, 'cart-1');
   assert.throws(() => validateAmazonCart(cart, item, 'other', 1));
   assert.throws(() => validateAmazonCart({ ...cart, lines: [...cart.lines, { ...cart.lines[0], asin: 'B000000000' }] }, item, 'offer/1', 1));
+});
+
+test('Amazon treats an empty active cart with the same item saved for later as empty', () => {
+  const secondary = '<div id="sc-secondary-list"><div class="sc-list-item" data-asin="B0H3QKR97T" data-itemid="secondary"></div></div>';
+  assert.deepEqual(parser.cart('<div id="sc-active-cart">' + secondary + '</div>' + savedCartHtml), { ready: true, lines: [] });
 });
 
 test('Amazon dynamic Pix requires a valid reference and the matching portal total', () => {
@@ -299,7 +306,7 @@ function simulateBrowser({
         const other = existingAsin
           ? '<div class="sc-list-item" data-asin="' + existingAsin + '" data-itemid="other-1" data-isselected="' + Number(otherSelected) + '"></div>'
           : '';
-        return (cartAdded ? cartHtml : '<div id="sc-active-cart"></div>') + other;
+        return '<div id="sc-active-cart">' + (cartAdded ? cartItemHtml : '') + other + '</div>' + savedCartHtml;
       }
       if (url.includes('/thankyou')) {
         if (thankYouError) {

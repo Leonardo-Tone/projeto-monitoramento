@@ -1,5 +1,6 @@
 'use strict';
 import { reconcileProductCards } from './cards.js';
+import { detectProductStore } from './product-store.js';
 // The local service owns products, collector state and timestamps.
 const icons = {
   chevron:'<path d="m6 9 6 6 6-6"/>',
@@ -205,18 +206,19 @@ function updateAccounts(){
   });
 }
 function setTabs(){document.querySelectorAll('.store-tab').forEach(b=>{const selected=b.dataset.store===currentStore;b.classList.toggle('active',selected);b.setAttribute('aria-selected',String(selected));b.tabIndex=selected?0:-1;});}
-function updateCapacity(){
-  const store=$('product-store').value;const count=products.filter(p=>p.store===store).length;
-  $('capacity-note').textContent=`${count}/10 produtos na ${storeNames[store]}.`;
-  $('product-url').placeholder=store==='amazon'?'https://www.amazon.com.br/dp/...':'https://produto.mercadolivre.com.br/...';
+function updateProductStore(){
+  let store=null;
+  try { store=detectProductStore(new URL($('product-url').value.trim())); } catch {}
+  const count=products.filter(p=>p.store===store).length;
+  $('product-store').textContent=store?storeNames[store]:'Loja identificada pelo link';
+  $('capacity-note').textContent=store?`${count}/10 produtos`:'Até 10 produtos por plataforma';
   $('seller-field').hidden=store!=='ml';
+  $('product-seller').disabled=store!=='ml';
 }
 function openProductDialog(){
-  editingId=null;$('product-store').disabled=false;$('product-dialog-title').textContent='Adicionar produto';$('product-submit').innerHTML=svg('plus')+'Adicionar ao radar';
+  editingId=null;$('product-dialog-title').textContent='Adicionar produto';$('product-submit').innerHTML=svg('plus')+'Adicionar ao radar';
   $('product-form').reset();$('product-name').placeholder='Título do anúncio';$('product-quantity').value='1';$('product-error').textContent='';
-  const preferred=currentStore==='all'?'amazon':currentStore;
-  $('product-store').value=products.filter(p=>p.store===preferred).length<10?preferred:preferred==='amazon'?'ml':'amazon';
-  updateCapacity();$('product-dialog').showModal();
+  updateProductStore();$('product-dialog').showModal();
 }
 document.querySelectorAll('[data-close]').forEach(b=>b.addEventListener('click',()=>$(b.dataset.close).close()));
 function applyTheme(value){
@@ -246,13 +248,14 @@ $('nav-browser-tests')?.addEventListener('click',()=>{setView('browser-tests');}
 document.querySelectorAll('.store-tab').forEach(b=>b.addEventListener('click',()=>{currentStore=b.dataset.store;setTabs();render();}));
 document.querySelector('.store-tabs').addEventListener('keydown',e=>{const tabs=[...document.querySelectorAll('.store-tab')],i=tabs.indexOf(document.activeElement);if(i<0||!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;e.preventDefault();tabs[e.key==='Home'?0:e.key==='End'?tabs.length-1:(i+(e.key==='ArrowRight'?1:-1)+tabs.length)%tabs.length].click();document.querySelector('.store-tab.active').focus();});
 $('available-only').addEventListener('change',render);
-$('search').addEventListener('input',render);$('product-store').addEventListener('change',updateCapacity);
+$('search').addEventListener('input',render);$('product-url').addEventListener('input',updateProductStore);
 $('product-form').addEventListener('submit',async e=>{
   e.preventDefault();const target=parseMoney($('product-target').value);
   if(Number.isNaN(target)){$('product-error').textContent='Use um preço maior que zero, como 1.299,90.';return;}
   try{
-    const payload={name:$('product-name').value.trim(),url:$('product-url').value.trim(),target,quantity:Number($('product-quantity').value),expectedSellerId:$('product-seller').value.trim()||null};
-    const editing=Boolean(editingId);if(!editing)payload.store=$('product-store').value;
+    const seller=$('product-seller');
+    const payload={name:$('product-name').value.trim(),url:$('product-url').value.trim(),target,quantity:Number($('product-quantity').value),expectedSellerId:seller.disabled?null:seller.value.trim()||null};
+    const editing=Boolean(editingId);
     await action(editing?'products/'+encodeURIComponent(editingId):'products',editing?'PATCH':'POST',payload);
     $('product-dialog').close();toast(editing?(monitoring?'Alteração salva. Será aplicada no próximo ciclo.':'Produto atualizado. Outro anúncio exige uma nova leitura.'):'Produto adicionado. A próxima consulta preencherá os dados.');
   }catch(error){$('product-error').textContent=error.message;}
@@ -272,9 +275,9 @@ $('product-list').addEventListener('click',e=>{
   const b=e.target.closest('button[data-action]');if(!b)return;const p=products.find(p=>p.id===b.dataset.id);if(!p)return;
   if(b.dataset.action==='history'){void showAvailabilityHistory(p);return;}
   if(b.dataset.action==='edit'){
-    editingId=p.id;$('product-form').reset();$('product-store').value=p.store;$('product-store').disabled=true;
+    editingId=p.id;$('product-form').reset();
     $('product-url').value=p.url;$('product-name').value=p.name??'';$('product-name').placeholder=p.title||'Título do anúncio';$('product-target').value=p.target===null?'':money.format(p.target);$('product-seller').value=p.expectedSellerId??'';$('product-quantity').value=String(p.quantity??1);
-    $('product-error').textContent='';$('product-dialog-title').textContent='Editar produto';$('product-submit').innerHTML=svg('check')+'Salvar alterações';updateCapacity();$('product-dialog').showModal();
+    $('product-error').textContent='';$('product-dialog-title').textContent='Editar produto';$('product-submit').innerHTML=svg('check')+'Salvar alterações';updateProductStore();$('product-dialog').showModal();
   }else if(b.dataset.action==='remove'){removeId=p.id;$('remove-message').textContent=displayName(p);$('remove-dialog').showModal();}
 });
 $('confirm-remove').addEventListener('click',async()=>{try{await action('products/'+encodeURIComponent(removeId),'DELETE');$('remove-dialog').close();toast('Produto removido.');}catch(error){toast(error.message);}});

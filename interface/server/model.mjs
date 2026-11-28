@@ -1,17 +1,23 @@
 import { randomUUID } from 'node:crypto';
 import { applyMetadata } from './metadata.mjs';
+import { detectProductStore } from '../product-store.js';
 
 export function productIdentity(value, store) {
   let u;
   try { u = new URL(value); } catch { throw new Error('Informe um link válido.'); }
   if (u.protocol !== 'https:' || u.username || u.password || u.port) throw new Error('Use um link HTTPS da loja, sem credenciais.');
+  const detected = detectProductStore(u);
+  if (store === undefined) {
+    if (!detected) throw new Error('Use um link da Amazon Brasil ou do Mercado Livre Brasil.');
+    store = detected;
+  }
   if (store === 'amazon') {
-    if (!['amazon.com.br','www.amazon.com.br'].includes(u.hostname)) throw new Error('Use o link completo da Amazon Brasil.');
+    if (detected !== store) throw new Error('Use o link completo da Amazon Brasil.');
     const asin = u.pathname.match(/\/(?:dp|gp\/product)\/([a-z0-9]{10})(?:\/|$)/i)?.[1]?.toUpperCase();
     if (!asin) throw new Error('O link Amazon precisa conter /dp/ASIN ou /gp/product/ASIN.');
     return { code:asin, type:'amazon', url:`https://www.amazon.com.br/dp/${asin}` };
   }
-  if (store !== 'ml' || !['produto.mercadolivre.com.br','www.mercadolivre.com.br','mercadolivre.com.br'].includes(u.hostname)) throw new Error('Use um link completo do Mercado Livre Brasil.');
+  if (store !== 'ml' || detected !== store) throw new Error('Use um link completo do Mercado Livre Brasil.');
   const catalog = u.pathname.match(/\/(?:p\/(MLB\d+)|up\/(MLBU\d+))(?:\/|$)/i)?.slice(1).find(Boolean)?.toUpperCase();
   const item = catalog ? u.searchParams.get('pdp_filters')?.match(/(?:^|\|)item_id:(MLB\d+)(?:\||$)/i)?.[1]?.toUpperCase() : u.pathname.match(/(MLB)-?(\d+)/i)?.slice(1).join('').toUpperCase();
   if (!item) throw new Error(catalog ? 'No catálogo, use o link da oferta com pdp_filters=item_id:MLB… para identificar o anúncio exato.' : 'Não foi possível identificar o código MLB do anúncio.');
@@ -22,13 +28,14 @@ export function productIdentity(value, store) {
 }
 
 export function productInput(input, existing = null) {
-  if (!input || !['amazon','ml'].includes(input.store)) throw new Error('Selecione uma plataforma válida.');
+  if (!input || (input.store !== undefined && !['amazon','ml'].includes(input.store))) throw new Error('Informe uma plataforma válida.');
   const rawName=input.name??'';
   if (typeof rawName!=='string') throw new Error('Nome do produto inválido.');
   const name=rawName.trim();
   if (name.length>100) throw new Error('O nome deve ter até 100 caracteres.');
   if (typeof input.url!=='string'||input.url.length>2000) throw new Error('Link inválido.');
   const identity=productIdentity(input.url,input.store);
+  const store=identity.type==='amazon'?'amazon':'ml';
   const target=input.target??null;
   if(target!==null&&(!Number.isFinite(target)||target<=0||target>99999999.99)) throw new Error('Preço limite inválido.');
   for(const key of ['alert','auto']) if(input[key]!==undefined&&typeof input[key]!=='boolean') throw new Error('Regra inválida.');
@@ -37,8 +44,8 @@ export function productInput(input, existing = null) {
   if(!Number.isInteger(quantity)||quantity<1||quantity>100)throw new Error('Quantidade deve ficar entre 1 e 100.');
   if(expectedSellerId!==null&&(typeof expectedSellerId!=='string'||!/^\d{1,20}$/.test(expectedSellerId))) throw new Error('O ID do vendedor deve conter apenas números.');
   return {
-    ...(existing??{}),id:existing?.id??randomUUID(),store:input.store,name,...identity,catalog:identity.catalog??null,
-    expectedSellerId:input.store==='ml'?expectedSellerId:null,
+    ...(existing??{}),id:existing?.id??randomUUID(),store,name,...identity,catalog:identity.catalog??null,
+    expectedSellerId:store==='ml'?expectedSellerId:null,
     target:target===null?null:Math.round(target*100)/100,
     quantity,
     alert:input.alert??existing?.alert??false,
