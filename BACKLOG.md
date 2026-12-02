@@ -39,3 +39,27 @@
   2. Remover a necessidade de seleção manual de plataforma no fluxo de cadastro (exibindo apenas um badge/indicador visual da loja detectada automaticamente e ajustando os campos específicos, como `expectedSellerId` no ML).
   3. Adicionar testes cobrindo cadastro sem `store` explícito (auto-detecção por URL) e validação de links de domínios não suportados.
 
+## P1 · Suportar compra na Amazon pela Buy Box quando não houver botão "Outros vendedores" (`#aod-ingress-link`)
+
+- **Status:** Pendente.
+- **Registrado em:** 2026-11-29
+- **Arquivos afetados:** `interface/server/amazon-purchase.mjs`, `interface/server/purchase-simulation.mjs`, `interface/test/amazon-purchase.test.mjs`
+- **Problema observado:**
+  Na tentativa de compra `1fa8e4ac` (28/11/2026 às 23:08, Minilata Umbreon `B0CXWVF4G2` por R$ 77,99), a `Amazon.com.br` era a única vendedora do produto (`totalVisivel: 1`, `totalInformado: 0`). Nessa condição, a página `/dp/:asin` exibe apenas a Buy Box principal (`#desktop_qualifiedBuyBox` com `#add-to-cart-button`) e não renderiza o link `#aod-ingress-link` (`#olpLinkWidget_feature_div` vazio), fazendo a compra falhar por timeout com `"Outros vendedores indisponível para esta oferta."`.
+- **Correção planejada:**
+  1. Em `amazon-purchase.mjs`: quando `#aod-ingress-link` não estiver disponível na página `/dp/:asin`, validar a oferta diretamente na Buy Box antes de clicar em `#add-to-cart-button` — confirmando explicitamente vendedor (`#merchantInfoFeature_feature_div`), envio (`#fulfillerInfoFeature_feature_div`), ausência de link de vendedor terceiro quando `AMAZON_DIRECT`, preço unitário igual a `unitCents`, limites de quantidade e `offerListingID` (`oid`) no formulário `#addToCart`.
+  2. Manter a revalidação estrita no carrinho (`/cart` via `validateAmazonCart`: `asin`, `oid`, `sellerId`, estoque, quantidade e preço) após adicionar pela Buy Box.
+  3. Cobrir o cenário de oferta única sem `#aod-ingress-link` em `purchase-simulation.mjs` e `amazon-purchase.test.mjs`.
+
+## P2 · Salvar HTML completo das páginas com falha no diagnóstico de compra (Amazon e Mercado Livre)
+
+- **Status:** Pendente.
+- **Registrado em:** 2026-11-29
+- **Arquivos afetados:** `interface/server/amazon-diagnostics.mjs`, `interface/server/amazon-purchase.mjs`, `interface/server/purchase-runner.mjs`
+- **Problema observado:**
+  Em falhas de compra na Amazon (`saveAmazonFailureHtml`), o Vigia salva apenas um relatório sanitizado com o HTML escapado dentro de `<pre>` (sem `input[type="hidden"]` e com textos trocados por `[ocultado]`), impedindo inspecionar os dados reais da página que causou o erro. No Mercado Livre (`purchase-runner.mjs`), não há salvamento automático do HTML completo das páginas no momento de falhas de compra.
+- **Melhoria planejada:**
+  1. Salvar o HTML completo (bruto, no estado exato do momento da falha) das páginas envolvidas em erros de compra tanto na Amazon quanto no Mercado Livre na pasta local `diagnostics/`.
+  2. Manter o resumo/timeline da falha associado aos arquivos salvos para facilitar a análise rápida do ponto exato de quebra.
+  3. Garantir persistência estritamente local (sem envio automático para a VPS) e adicionar testes cobrindo o salvamento dos HTMLs completos em falhas de ambas as plataformas.
+
