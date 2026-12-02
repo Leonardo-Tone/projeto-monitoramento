@@ -3,8 +3,6 @@ package com.vigia.app.ui.components
 import android.content.Context
 import android.graphics.BitmapFactory
 import android.util.LruCache
-import androidx.compose.animation.Crossfade
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Box
@@ -103,31 +101,26 @@ fun ProductThumbnail(
         color = Color.White,
         border = BorderStroke(1.dp, colors.line),
     ) {
-        Crossfade(
-            targetState = bitmap,
-            animationSpec = tween(durationMillis = 180),
-            label = "product_thumb",
-        ) { loaded ->
-            if (loaded != null) {
-                Image(
-                    bitmap = loaded,
-                    contentDescription = null,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            } else {
-                Surface(
-                    color = if (isAmazon) Color(0xFF232F3E) else Color(0xFFFFE600),
-                    modifier = Modifier.fillMaxSize(),
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Text(
-                            text = if (isAmazon) "a" else "m",
-                            color = if (isAmazon) Color(0xFFFF9900) else Color(0xFF2D3277),
-                            fontWeight = FontWeight.ExtraBold,
-                            style = MaterialTheme.typography.titleMedium,
-                        )
-                    }
+        val loaded = bitmap
+        if (loaded != null) {
+            Image(
+                bitmap = loaded,
+                contentDescription = null,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize(),
+            )
+        } else {
+            Surface(
+                color = if (isAmazon) Color(0xFF232F3E) else Color(0xFFFFE600),
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Text(
+                        text = if (isAmazon) "a" else "m",
+                        color = if (isAmazon) Color(0xFFFF9900) else Color(0xFF2D3277),
+                        fontWeight = FontWeight.ExtraBold,
+                        style = MaterialTheme.typography.titleMedium,
+                    )
                 }
             }
         }

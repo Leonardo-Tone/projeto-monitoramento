@@ -69,9 +69,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
@@ -84,6 +84,9 @@ import com.vigia.app.ui.theme.VigiaCard
 import com.vigia.app.ui.theme.VigiaPill
 import com.vigia.app.ui.theme.VigiaThemeColors
 import java.util.Locale
+
+private val ptBrLocale = Locale("pt", "BR")
+private val storeTabOrder = mapOf("all" to 0, "amazon" to 1, "ml" to 2)
 
 private val notificationLevelOptions = listOf(
     "inherit" to "Herdar padrão do evento",
@@ -156,13 +159,18 @@ fun ProductsScreen(
         label = "banner_border",
     )
 
-    val pulseTransition = rememberInfiniteTransition(label = "pulse_dot")
-    val dotAlpha by pulseTransition.animateFloat(
-        initialValue = 1f,
-        targetValue = 0.35f,
-        animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
-        label = "dot_alpha",
-    )
+    val onEditProduct = remember {
+        { product: ProductItem ->
+            editingProduct = product
+            prefillUrl = null
+            showProductDialog = true
+        }
+    }
+    val onDeleteProduct = remember {
+        { product: ProductItem ->
+            productToDelete = product
+        }
+    }
 
     Box(modifier = modifier.fillMaxSize().background(colors.surface)) {
         Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
@@ -178,12 +186,10 @@ fun ProductsScreen(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                modifier = Modifier
-                                    .size(9.dp)
-                                    .alpha(if (state.monitoring.running) dotAlpha else 1f)
-                                    .clip(CircleShape)
-                                    .background(if (state.monitoring.running) colors.green else colors.muted),
+                            MonitoringStatusDot(
+                                running = state.monitoring.running,
+                                activeColor = colors.green,
+                                idleColor = colors.muted,
                             )
                             Spacer(Modifier.width(8.dp))
                             Text(
@@ -285,11 +291,10 @@ fun ProductsScreen(
             )
             Spacer(Modifier.height(12.dp))
 
-            val storeOrder = mapOf("all" to 0, "amazon" to 1, "ml" to 2)
             AnimatedContent(
                 targetState = storeFilter,
                 transitionSpec = {
-                    val forward = (storeOrder[targetState] ?: 0) >= (storeOrder[initialState] ?: 0)
+                    val forward = (storeTabOrder[targetState] ?: 0) >= (storeTabOrder[initialState] ?: 0)
                     val inAnim = fadeIn(tween(180)) + slideInHorizontally(tween(200)) { if (forward) it / 8 else -it / 8 }
                     val outAnim = fadeOut(tween(120)) + slideOutHorizontally(tween(140)) { if (forward) -it / 10 else it / 10 }
                     inAnim togetherWith outAnim
@@ -323,20 +328,19 @@ fun ProductsScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                         modifier = Modifier.fillMaxSize(),
                     ) {
-                        items(listForTab, key = { it.id }) { product ->
+                        items(
+                            items = listForTab,
+                            key = { it.id },
+                            contentType = { "product_card" },
+                        ) { product ->
                             ProductCard(
                                 product = product,
                                 runtime = state.runtimeByProductId[product.id],
-                                modifier = Modifier.animateItem(),
-                                onEdit = {
-                                    editingProduct = product
-                                    prefillUrl = null
-                                    showProductDialog = true
-                                },
-                                onDelete = { productToDelete = product },
+                                onEdit = onEditProduct,
+                                onDelete = onDeleteProduct,
                             )
                         }
-                        item(key = "bottom_spacer") { Spacer(Modifier.height(76.dp)) }
+                        item(key = "bottom_spacer", contentType = "spacer") { Spacer(Modifier.height(76.dp)) }
                     }
                 }
             }
@@ -398,12 +402,43 @@ fun ProductsScreen(
 }
 
 @Composable
+private fun MonitoringStatusDot(
+    running: Boolean,
+    activeColor: Color,
+    idleColor: Color,
+) {
+    if (!running) {
+        Box(
+            modifier = Modifier
+                .size(9.dp)
+                .clip(CircleShape)
+                .background(idleColor),
+        )
+        return
+    }
+    val pulseTransition = rememberInfiniteTransition(label = "pulse_dot")
+    val dotAlpha = pulseTransition.animateFloat(
+        initialValue = 1f,
+        targetValue = 0.35f,
+        animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
+        label = "dot_alpha",
+    )
+    Box(
+        modifier = Modifier
+            .size(9.dp)
+            .graphicsLayer { alpha = dotAlpha.value }
+            .clip(CircleShape)
+            .background(activeColor),
+    )
+}
+
+@Composable
 private fun ProductCard(
     product: ProductItem,
     runtime: RuntimeProductState?,
     modifier: Modifier = Modifier,
-    onEdit: () -> Unit,
-    onDelete: () -> Unit,
+    onEdit: (ProductItem) -> Unit,
+    onDelete: (ProductItem) -> Unit,
 ) {
     val colors = VigiaThemeColors.current
     val isAmazon = product.store == "amazon"
@@ -418,6 +453,15 @@ private fun ProductCard(
         }
         false -> Triple("Indisponível", colors.raised, colors.muted)
         null -> Triple("Aguardando PC", colors.raised, colors.muted)
+    }
+
+    val priceText = remember(runtime?.price) {
+        runtime?.price?.let { String.format(ptBrLocale, "R$ %.2f", it) } ?: "Sem leitura"
+    }
+    val subtitleText = remember(product.target, product.quantity, runtime?.seller) {
+        val targetText = product.target?.let { String.format(ptBrLocale, "Alvo: R$ %.2f", it) } ?: "Sem alvo"
+        val sellerText = runtime?.seller?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+        "$targetText · Qtd: ${product.quantity}$sellerText"
     }
 
     VigiaCard(modifier = modifier.fillMaxWidth()) {
@@ -451,10 +495,10 @@ private fun ProductCard(
                 }
             }
             Row {
-                IconButton(onClick = onEdit, modifier = Modifier.size(34.dp)) {
+                IconButton(onClick = { onEdit(product) }, modifier = Modifier.size(34.dp)) {
                     Icon(Icons.Default.Edit, contentDescription = "Editar", tint = colors.secondary, modifier = Modifier.size(18.dp))
                 }
-                IconButton(onClick = onDelete, modifier = Modifier.size(34.dp)) {
+                IconButton(onClick = { onDelete(product) }, modifier = Modifier.size(34.dp)) {
                     Icon(Icons.Default.Delete, contentDescription = "Remover", tint = colors.muted, modifier = Modifier.size(18.dp))
                 }
             }
@@ -466,7 +510,6 @@ private fun ProductCard(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            val priceText = runtime?.price?.let { String.format(Locale("pt", "BR"), "R$ %.2f", it) } ?: "Sem leitura"
             Text(
                 text = priceText,
                 style = MaterialTheme.typography.titleMedium,
@@ -477,12 +520,12 @@ private fun ProductCard(
         }
 
         Spacer(Modifier.height(6.dp))
-        val targetText = product.target?.let { String.format(Locale("pt", "BR"), "Alvo: R$ %.2f", it) } ?: "Sem alvo"
-        val sellerText = runtime?.seller?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
         Text(
-            text = "$targetText · Qtd: ${product.quantity}$sellerText",
+            text = subtitleText,
             style = MaterialTheme.typography.bodySmall,
             color = colors.secondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
 
         val flags = buildList {
