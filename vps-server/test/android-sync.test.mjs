@@ -155,6 +155,15 @@ test('Multi-PC monitoring control, interval bounds (15-120s), stagger offsets, o
     const pc1 = await loginAs(baseUrl, { deviceLabel: 'PC-1', deviceType: 'desktop' });
     const pcHeaders = { Authorization: `Bearer ${pc1.sessionToken}`, 'Content-Type': 'application/json' };
 
+    // Sem nenhum PC online, iniciar monitoramento deve ser bloqueado com 409 NO_ONLINE_PC
+    const startWithoutPc = await fetch(`${baseUrl}/api/monitoring/control`, {
+      method: 'POST',
+      headers: pcHeaders,
+      body: JSON.stringify({ action: 'start' }),
+    });
+    assert.equal(startWithoutPc.status, 409);
+    assert.equal((await startWithoutPc.json()).code, 'NO_ONLINE_PC');
+
     // Conecta 3 PCs via heartbeat (com status somente-leitura de perfis)
     for (const [id, name] of [['pc-a', 'Desktop Sala'], ['pc-b', 'Notebook'], ['pc-c', 'Mini PC']]) {
       const hb = await fetch(`${baseUrl}/api/pcs/heartbeat`, {

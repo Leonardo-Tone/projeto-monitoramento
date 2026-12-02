@@ -702,6 +702,16 @@ export function createVpsServer({
           else if (body.action === 'stop') running = false;
           else if (typeof body.running === 'boolean') running = body.running;
 
+          if (running === true) {
+            const currentSchedule = db.computeMonitoringSchedule(session.user.id);
+            if (currentSchedule.activePcCount === 0) {
+              return sendJson(409, {
+                error: 'Nenhum computador online. Abra o Vigia no PC para iniciar o monitoramento.',
+                code: 'NO_ONLINE_PC',
+              });
+            }
+          }
+
           let schedule;
           try {
             schedule = db.setMonitoringState(session.user.id, {

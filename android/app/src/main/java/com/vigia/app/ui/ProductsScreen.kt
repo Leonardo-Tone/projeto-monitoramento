@@ -225,28 +225,37 @@ fun ProductsScreen(
                                     )
                                 }
                                 Spacer(Modifier.height(4.dp))
-                                val activePcs = state.monitoring.activePcCount
+                                val activePcs = maxOf(state.monitoring.activePcCount, state.pcs.count { it.online })
                                 val effSec = (state.monitoring.effectiveIntervalMs / 1000L).coerceAtLeast(1L)
                                 Text(
-                                    text = if (activePcs > 1) {
-                                        "$activePcs PCs online · ~${effSec}s efetivos (${state.monitoring.intervalSeconds}s/PC)"
-                                    } else {
-                                        "$activePcs PC online · intervalo ${state.monitoring.intervalSeconds}s"
+                                    text = when {
+                                        activePcs <= 0 && state.monitoring.running ->
+                                            "Nenhum PC online · aguardando computador reconectar"
+                                        activePcs <= 0 ->
+                                            "Nenhum PC online · abra o Vigia no computador"
+                                        activePcs > 1 ->
+                                            "$activePcs PCs online · ~${effSec}s efetivos (${state.monitoring.intervalSeconds}s/PC)"
+                                        else ->
+                                            "$activePcs PC online · intervalo ${state.monitoring.intervalSeconds}s"
                                     },
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = colors.secondary,
+                                    color = if (activePcs <= 0) colors.warning else colors.secondary,
                                 )
                             }
                             Row(verticalAlignment = Alignment.CenterVertically) {
+                                val canToggle = state.monitoring.running || maxOf(state.monitoring.activePcCount, state.pcs.count { it.online }) > 0
                                 IconButton(onClick = onRefresh) {
                                     Icon(Icons.Default.Refresh, contentDescription = "Atualizar", tint = colors.secondary)
                                 }
                                 Button(
                                     onClick = onToggleMonitoring,
+                                    enabled = canToggle,
                                     shape = RoundedCornerShape(8.dp),
                                     colors = ButtonDefaults.buttonColors(
                                         containerColor = if (state.monitoring.running) colors.error else colors.accentFill,
                                         contentColor = Color.White,
+                                        disabledContainerColor = colors.line,
+                                        disabledContentColor = colors.muted,
                                     ),
                                 ) {
                                     Icon(

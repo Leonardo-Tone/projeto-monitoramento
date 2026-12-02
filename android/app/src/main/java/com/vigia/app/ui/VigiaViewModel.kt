@@ -307,7 +307,15 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun toggleMonitoring() {
         viewModelScope.launch {
-            val action = if (_uiState.value.monitoring.running) "stop" else "start"
+            val current = _uiState.value
+            val action = if (current.monitoring.running) "stop" else "start"
+            val onlinePcs = maxOf(current.monitoring.activePcCount, current.pcs.count { it.online })
+            if (action == "start" && onlinePcs <= 0) {
+                _uiState.update {
+                    it.copy(errorMessage = "Nenhum computador online. Abra o Vigia no PC para iniciar o monitoramento.")
+                }
+                return@launch
+            }
             try {
                 val schedule = api.controlMonitoring(action = action)
                 _uiState.update {
@@ -518,7 +526,13 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
                     "pcs_updated" -> {
                         runCatching {
                             val ev = api.json.decodeFromString<SsePcsUpdatedEvent>(rawData)
-                            _uiState.update { it.copy(pcs = ev.pcs) }
+                            val onlineCount = ev.pcs.count { it.online }
+                            _uiState.update {
+                                it.copy(
+                                    pcs = ev.pcs,
+                                    monitoring = it.monitoring.copy(activePcCount = onlineCount),
+                                )
+                            }
                         }
                     }
                     "config_updated" -> {
