@@ -1541,12 +1541,24 @@ body:has(dialog[open]) { overflow: hidden; }
 
 /* Fluidez e micro-interações aceleradas por GPU */
 @keyframes vigiaViewEnter {
-  from { opacity: 0; transform: translateY(6px); }
+  from { opacity: 0; transform: translateY(8px); }
   to { opacity: 1; transform: translateY(0); }
 }
+@keyframes vigiaSlideFromRight {
+  from { opacity: 0; transform: translateX(18px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+@keyframes vigiaSlideFromLeft {
+  from { opacity: 0; transform: translateX(-18px); }
+  to { opacity: 1; transform: translateX(0); }
+}
 @keyframes vigiaDialogEnter {
-  from { opacity: 0; transform: translateY(8px) scale(0.98); }
+  from { opacity: 0; transform: translateY(18px) scale(0.95); }
   to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes vigiaBackdropEnter {
+  from { opacity: 0; }
+  to { opacity: 1; }
 }
 @keyframes vigiaPulseDot {
   0%, 100% { box-shadow: 0 0 0 0 rgba(35, 94, 67, 0.45); }
@@ -1559,10 +1571,19 @@ body:has(dialog[open]) { overflow: hidden; }
   #browser-tests-view:not([hidden]),
   .settings-section:not([hidden]),
   .qr-box:not([hidden]) {
-    animation: vigiaViewEnter 190ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    animation: vigiaViewEnter 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
+  #product-list.anim-from-right {
+    animation: vigiaSlideFromRight 210ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
+  #product-list.anim-from-left {
+    animation: vigiaSlideFromLeft 210ms cubic-bezier(0.16, 1, 0.3, 1) both;
   }
   dialog[open] {
-    animation: vigiaDialogEnter 170ms cubic-bezier(0.22, 1, 0.36, 1) both;
+    animation: vigiaDialogEnter 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  }
+  dialog[open]::backdrop {
+    animation: vigiaBackdropEnter 180ms ease-out both;
   }
   .button, .nav-item, .store-tab, .settings-tab, .icon-button {
     transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 110ms ease, box-shadow 140ms ease;

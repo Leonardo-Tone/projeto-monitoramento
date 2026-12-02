@@ -246,7 +246,20 @@ $('nav-devices')?.addEventListener('click',()=>{setView('devices');});
 $('nav-admin')?.addEventListener('click',()=>{setView('admin');});
 $('nav-browser-tests')?.addEventListener('click',()=>{setView('browser-tests');});
 ['add-top','empty-add'].forEach(id=>$(id).addEventListener('click',openProductDialog));
-document.querySelectorAll('.store-tab').forEach(b=>b.addEventListener('click',()=>{currentStore=b.dataset.store;setTabs();render();}));
+const STORE_TAB_ORDER={all:0,amazon:1,ml:2};
+function animateProductList(direction){
+  const list=$('product-list');
+  if(!list)return;
+  list.classList.remove('anim-from-right','anim-from-left');
+  void list.offsetWidth;
+  list.classList.add(direction>=0?'anim-from-right':'anim-from-left');
+}
+document.querySelectorAll('.store-tab').forEach(b=>b.addEventListener('click',()=>{
+  const nextStore=b.dataset.store;
+  if(nextStore===currentStore)return;
+  const dir=(STORE_TAB_ORDER[nextStore]??0)-(STORE_TAB_ORDER[currentStore]??0);
+  currentStore=nextStore;setTabs();render();animateProductList(dir);
+}));
 document.querySelector('.store-tabs').addEventListener('keydown',e=>{const tabs=[...document.querySelectorAll('.store-tab')],i=tabs.indexOf(document.activeElement);if(i<0||!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;e.preventDefault();tabs[e.key==='Home'?0:e.key==='End'?tabs.length-1:(i+(e.key==='ArrowRight'?1:-1)+tabs.length)%tabs.length].click();document.querySelector('.store-tab.active').focus();});
 $('available-only').addEventListener('change',render);
 $('search').addEventListener('input',render);$('product-url').addEventListener('input',updateProductStore);
