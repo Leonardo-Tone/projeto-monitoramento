@@ -1,0 +1,241 @@
+package com.vigia.app.data
+
+import android.os.Build
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import okhttp3.Call
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.File
+import java.io.IOException
+import java.net.URLEncoder
+import java.util.concurrent.TimeUnit
+
+class ApiException(
+    val statusCode: Int,
+    override val message: String,
+    val code: String? = null,
+) : IOException(message)
+
+class VigiaApiClient(private val sessionStore: SessionStore) {
+    val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        explicitNulls = true
+    }
+
+    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(20, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .build()
+
+    private val sseClient = OkHttpClient.Builder()
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(0, TimeUnit.SECONDS)
+        .build()
+
+    fun buildGoogleLoginUrl(): String {
+        val callback = URLEncoder.encode("vigia://auth/callback", "UTF-8")
+        return "${sessionStore.vpsUrl}/auth/google/start?callback=$callback"
+    }
+
+    private suspend fun executeJson(
+        path: String,
+        method: String = "GET",
+        bodyJson: String? = null,
+        auth: Boolean = true,
+    ): String = withContext(Dispatchers.IO) {
+        val baseUrl = sessionStore.vpsUrl
+        val builder = Request.Builder().url("$baseUrl$path")
+        if (auth) {
+            val token = sessionStore.sessionToken
+                ?: throw ApiException(401, "Sessão não autenticada.")
+            builder.header("Authorization", "Bearer $token")
+        }
+        when (method) {
+            "GET" -> builder.get()
+            "DELETE" -> builder.delete(bodyJson?.toRequestBody(jsonMediaType))
+            "PUT" -> builder.put((bodyJson ?: "{}").toRequestBody(jsonMediaType))
+            "PATCH" -> builder.patch((bodyJson ?: "{}").toRequestBody(jsonMediaType))
+            else -> builder.post((bodyJson ?: "{}").toRequestBody(jsonMediaType))
+        }
+        client.newCall(builder.build()).execute().use { response ->
+            val raw = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                val err = runCatching { json.decodeFromString<ApiErrorResponse>(raw) }.getOrNull()
+                if (response.code == 401 && auth) {
+                    sessionStore.clearSession()
+                }
+                throw ApiException(
+                    statusCode = response.code,
+                    message = err?.error ?: "Erro HTTP ${response.code} no servidor VPS.",
+                    code = err?.code,
+                )
+            }
+            raw
+        }
+    }
+
+    suspend fun exchangeAuthCode(code: String): AuthExchangeResponse {
+        val payload = buildJsonObject {
+            put("code", code)
+            put("deviceLabel", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+            put("deviceType", "android")
+        }
+        val raw = executeJson("/api/auth/exchange", method = "POST", bodyJson = payload.toString(), auth = false)
+        return json.decodeFromString(raw)
+    }
+
+    suspend fun getMe(): MeResponse {
+        val raw = executeJson("/api/me")
+        return json.decodeFromString(raw)
+    }
+
+    suspend fun pairDevice(token: String, fcmToken: String?): PairResponse {
+        val payload = buildJsonObject {
+            put("token", token)
+            put("deviceName", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
+            put("platform", "android")
+            if (!fcmToken.isNullOrBlank()) put("fcmToken", fcmToken)
+        }
+        val raw = executeJson("/api/devices/pair", method = "POST", bodyJson = payload.toString())
+        return json.decodeFromString(raw)
+    }
+
+    suspend fun updateFcmToken(fcmToken: String) {
+        val payload = buildJsonObject { put("fcmToken", fcmToken) }
+        executeJson("/api/devices/fcm-token", method = "PUT", bodyJson = payload.toString())
+    }
+
+    suspend fun getUserData(): UserDataResponse {
+        val raw = executeJson("/api/user/data")
+        return json.decodeFromString(raw)
+    }
+
+    suspend fun saveUserData(
+        products: List<ProductItem>,
+        settings: VigiaSettings,
+        baseVersion: Int? = null,
+    ): SaveUserDataResponse {
+        val payload = buildJsonObject {
+            put("products", json.parseToJsonElement(json.encodeToString(products)))
+            put("settings", json.parseToJsonElement(json.encodeToString(settings)))
+            if (baseVersion != null) put("baseVersion", baseVersion)
+        }
+        val raw = executeJson("/api/user/data", method = "PUT", bodyJson = payload.toString())
+        return json.decodeFromString(raw)
+    }
+
+    suspend fun getRuntimeState(): RuntimeStateResponse {
+        val raw = executeJson("/api/runtime/state")
+        return json.decodeFromString(raw)
+    }
+
+    suspend fun controlMonitoring(
+        action: String? = null,
+        intervalSeconds: Int? = null,
+    ): MonitoringSchedule {
+        val payload = buildJsonObject {
+            if (action != null) put("action", action)
+            if (intervalSeconds != null) put("intervalSeconds", intervalSeconds)
+        }
+        val raw = executeJson("/api/monitoring/control", method = "POST", bodyJson = payload.toString())
+        return json.decodeFromString(raw)
+    }
+
+    suspend fun getLatestAndroidUpdate(): UpdateManifest {
+        val raw = executeJson("/api/updates/latest?platform=android")
+        return json.decodeFromString(raw)
+    }
+
+    suspend fun downloadApk(filename: String, targetFile: File): File = withContext(Dispatchers.IO) {
+        val token = sessionStore.sessionToken ?: throw ApiException(401, "Sessão não autenticada.")
+        val encoded = URLEncoder.encode(filename, "UTF-8").replace("+", "%20")
+        val request = Request.Builder()
+            .url("${sessionStore.vpsUrl}/api/updates/download/$encoded")
+            .header("Authorization", "Bearer $token")
+            .get()
+            .build()
+        client.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw ApiException(response.code, "Falha ao baixar APK (HTTP ${response.code}).")
+            }
+            targetFile.parentFile?.mkdirs()
+            response.body?.byteStream()?.use { input ->
+                targetFile.outputStream().use { output -> input.copyTo(output) }
+            } ?: throw ApiException(500, "Resposta vazia ao baixar APK.")
+        }
+        targetFile
+    }
+
+    suspend fun logout() {
+        runCatching { executeJson("/api/auth/logout", method = "POST") }
+        sessionStore.clearSession()
+    }
+
+    fun openSseStream(onEvent: (eventName: String, data: String) -> Unit, onClosed: () -> Unit): Call? {
+        val token = sessionStore.sessionToken ?: return null
+        val request = Request.Builder()
+            .url("${sessionStore.vpsUrl}/api/events/stream")
+            .header("Authorization", "Bearer $token")
+            .header("Accept", "text/event-stream")
+            .get()
+            .build()
+        val call = sseClient.newCall(request)
+        call.enqueue(object : okhttp3.Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                onClosed()
+            }
+
+            override fun onResponse(call: Call, response: okhttp3.Response) {
+                response.use { res ->
+                    if (!res.isSuccessful) {
+                        onClosed()
+                        return
+                    }
+                    val source = res.body?.source() ?: run {
+                        onClosed()
+                        return
+                    }
+                    var eventName = "message"
+                    val dataBuilder = StringBuilder()
+                    try {
+                        while (!source.exhausted()) {
+                            val line = source.readUtf8Line() ?: break
+                            when {
+                                line.isEmpty() -> {
+                                    if (dataBuilder.isNotEmpty()) {
+                                        onEvent(eventName, dataBuilder.toString())
+                                        dataBuilder.setLength(0)
+                                        eventName = "message"
+                                    }
+                                }
+                                line.startsWith(":") -> Unit
+                                line.startsWith("event:") -> eventName = line.removePrefix("event:").trim()
+                                line.startsWith("data:") -> {
+                                    if (dataBuilder.isNotEmpty()) dataBuilder.append('\n')
+                                    dataBuilder.append(line.removePrefix("data:").trim())
+                                }
+                            }
+                        }
+                    } catch (_: Exception) {
+                        // Stream encerrada
+                    } finally {
+                        onClosed()
+                    }
+                }
+            }
+        })
+        return call
+    }
+}

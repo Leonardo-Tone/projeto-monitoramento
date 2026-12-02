@@ -1,0 +1,243 @@
+package com.vigia.app.data
+
+import kotlinx.serialization.SerialName
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
+
+@Serializable
+data class UserProfile(
+    val id: String = "",
+    val email: String = "",
+    val name: String = "",
+    val picture: String = "",
+    val role: String = "user",
+)
+
+@Serializable
+data class AuthExchangeResponse(
+    val sessionToken: String,
+    val expiresAt: String = "",
+    val deviceType: String = "android",
+    val paired: Boolean = false,
+    val user: UserProfile,
+)
+
+@Serializable
+data class MeResponse(
+    val user: UserProfile,
+    val deviceType: String = "android",
+    val paired: Boolean = false,
+)
+
+@Serializable
+data class QrPayload(
+    val v: Int = 1,
+    val vpsUrl: String,
+    val token: String,
+)
+
+@Serializable
+data class PairedDevice(
+    val deviceId: String = "",
+    val pcId: String = "",
+    val deviceName: String = "",
+    val platform: String = "android",
+    val createdAt: String = "",
+)
+
+@Serializable
+data class PairResponse(
+    val ok: Boolean = false,
+    val paired: Boolean = false,
+    val device: PairedDevice? = null,
+)
+
+@Serializable
+data class ProductItem(
+    val id: String,
+    val store: String,
+    val url: String,
+    val name: String = "",
+    val title: String? = null,
+    val imageUrl: String? = null,
+    val target: Double? = null,
+    val quantity: Int = 1,
+    val alert: Boolean = false,
+    val auto: Boolean = false,
+    val expectedSellerId: String? = null,
+    val notificationLevel: String = "inherit",
+)
+
+@Serializable
+data class PurchaseSettings(
+    val enabled: Boolean = false,
+    val freeShippingOnly: Boolean = false,
+    val maxShippingCents: Long? = null,
+    val includeShipping: Boolean = false,
+    val paymentMethod: String = "pix",
+    val cardLastFour: String? = null,
+)
+
+@Serializable
+data class AmazonSettings(
+    val onlyAmazon: Boolean = false,
+    val purchase: PurchaseSettings = PurchaseSettings(),
+)
+
+@Serializable
+data class MlSettings(
+    val requireReputation: Boolean = false,
+    val minReputation: String = "5_green",
+    val requireLeader: Boolean = false,
+    val minLeader: String = "silver",
+    val matchMode: String = "all",
+    val purchase: PurchaseSettings = PurchaseSettings(),
+)
+
+@Serializable
+data class MonitoringSettings(
+    val intervalSeconds: Int = 30,
+)
+
+@Serializable
+data class NotificationsSettings(
+    val levels: Map<String, String> = mapOf(
+        "ALVO_ATINGIDO" to "extreme",
+        "PIX_GERADO" to "extreme",
+        "COMPRA_REALIZADA" to "strong",
+        "DISPONIBILIDADE_CONFIRMADA" to "persistent",
+        "PERFIL_SESSAO_EXPIRADA" to "normal",
+    ),
+)
+
+@Serializable
+data class VigiaSettings(
+    val amazon: AmazonSettings = AmazonSettings(),
+    val ml: MlSettings = MlSettings(),
+    val monitoring: MonitoringSettings = MonitoringSettings(),
+    val notifications: NotificationsSettings = NotificationsSettings(),
+)
+
+@Serializable
+data class UserDataResponse(
+    val exists: Boolean = false,
+    val products: List<ProductItem> = emptyList(),
+    val settings: VigiaSettings? = null,
+    val version: Int = 0,
+    val updatedAt: String? = null,
+)
+
+@Serializable
+data class SaveUserDataResponse(
+    val ok: Boolean = false,
+    val version: Int = 0,
+    val updatedAt: String? = null,
+)
+
+@Serializable
+data class RuntimeProductState(
+    val productId: String,
+    val price: Double? = null,
+    val available: Boolean? = null,
+    val eligible: Boolean? = null,
+    val seller: String? = null,
+    val delivery: String? = null,
+    val freight: Double? = null,
+    val error: String? = null,
+    val observation: String? = null,
+    val lastCheckedAt: String? = null,
+    val reportedByPcId: String = "",
+    val updatedAt: String? = null,
+)
+
+@Serializable
+data class PcDevice(
+    val pcId: String,
+    val name: String = "",
+    val appVersion: String = "",
+    val profilesStatus: Map<String, String> = emptyMap(),
+    val online: Boolean = false,
+    val lastSeenAt: String? = null,
+)
+
+@Serializable
+data class MonitoringSlot(
+    val pcId: String,
+    val name: String = "",
+    val slotIndex: Int = 0,
+    val offsetMs: Long = 0,
+)
+
+@Serializable
+data class MonitoringSchedule(
+    val running: Boolean = false,
+    val intervalSeconds: Int = 30,
+    val intervalMs: Long = 30_000,
+    val epochMs: Long = 0,
+    val activePcCount: Int = 0,
+    val effectiveIntervalMs: Long = 30_000,
+    val slots: List<MonitoringSlot> = emptyList(),
+)
+
+@Serializable
+data class NotificationEventItem(
+    val eventId: String,
+    val productId: String? = null,
+    val eventType: String,
+    val createdAt: String = "",
+    val payload: JsonObject? = null,
+)
+
+@Serializable
+data class PurchaseClaimItem(
+    val claimId: String,
+    val productId: String,
+    val pcId: String = "",
+    val status: String,
+    val details: JsonObject? = null,
+    val createdAt: String = "",
+    val finishedAt: String? = null,
+)
+
+@Serializable
+data class RuntimeStateResponse(
+    val runtime: List<RuntimeProductState> = emptyList(),
+    val pcs: List<PcDevice> = emptyList(),
+    val monitoring: MonitoringSchedule = MonitoringSchedule(),
+    val recentEvents: List<NotificationEventItem> = emptyList(),
+    val recentPurchases: List<PurchaseClaimItem> = emptyList(),
+)
+
+@Serializable
+data class UpdateManifest(
+    val available: Boolean = false,
+    val platform: String = "android",
+    val version: String? = null,
+    val filename: String? = null,
+    val sha256: String? = null,
+    val notes: String? = null,
+)
+
+@Serializable
+data class ApiErrorResponse(
+    val error: String? = null,
+    val code: String? = null,
+)
+
+object StoreDetector {
+    private val urlRegex = Regex("""https://[^\s"'<>]+""", RegexOption.IGNORE_CASE)
+
+    fun extractFirstHttpsUrl(rawText: String?): String? {
+        if (rawText.isNullOrBlank()) return null
+        return urlRegex.find(rawText)?.value?.trimEnd('.', ',', ';', ')')
+    }
+
+    fun detectStoreFromUrl(url: String): String? {
+        val host = runCatching { java.net.URI(url.trim()).host?.lowercase() }.getOrNull() ?: return null
+        return when {
+            host == "amazon.com.br" || host.endsWith(".amazon.com.br") || host == "a.co" -> "amazon"
+            host == "mercadolivre.com.br" || host.endsWith(".mercadolivre.com.br") || host == "meli.la" -> "ml"
+            else -> null
+        }
+    }
+}
