@@ -4,7 +4,11 @@ import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { chromeProfile } from './profiles.mjs';
 
-const DELTA_FIELDS = ['title', 'imageUrl', 'price', 'available', 'eligible', 'seller', 'delivery', 'freight', 'error', 'observation'];
+const DELTA_FIELDS = [
+  'title', 'imageUrl', 'price', 'available', 'eligible', 'seller', 'sellerId',
+  'delivery', 'freight', 'reputationLevel', 'powerSellerStatus', 'eligibilityReason',
+  'error', 'observation',
+];
 
 export async function loadOrCreatePcId(dataDirectory) {
   await mkdir(dataDirectory, { recursive: true });
@@ -249,4 +253,59 @@ export class VpsSseClient {
 
 export function defaultPcName() {
   return hostname() || 'Computador Vigia';
+}
+
+export class HistorySyncTracker {
+  constructor({ pcId, authClient } = {}) {
+    this.pcId = pcId;
+    this.authClient = authClient;
+    this.syncedAvailabilityIds = new Set();
+    this.syncedOrderUpdatedAt = new Map();
+    this.syncing = false;
+  }
+
+  async syncFromRegistry(registry) {
+    if (this.syncing || !this.authClient?.authenticated || this.authClient.offlineMode) return null;
+    const allHistory = Array.isArray(registry?.availabilityHistory) ? registry.availabilityHistory : [];
+    const allOrders = Array.isArray(registry?.purchaseOrders) ? registry.purchaseOrders : [];
+
+    const unsyncedHistory = allHistory
+      .filter(h => h?.id && !this.syncedAvailabilityIds.has(h.id))
+      .slice(-200);
+
+    const unsyncedOrders = allOrders
+      .filter(o => o?.id && this.syncedOrderUpdatedAt.get(o.id) !== (o.updatedAt ?? o.createdAt ?? ''))
+      .slice(-50);
+
+    if (!unsyncedHistory.length && !unsyncedOrders.length) return null;
+
+    this.syncing = true;
+    try {
+      const res = await this.authClient.syncHistoryAndOrders({
+        pcId: this.pcId,
+        availabilityEntries: unsyncedHistory,
+        purchaseOrders: unsyncedOrders,
+      });
+      if (res?.ok) {
+        for (const h of unsyncedHistory) this.syncedAvailabilityIds.add(h.id);
+        for (const o of unsyncedOrders) this.syncedOrderUpdatedAt.set(o.id, o.updatedAt ?? o.createdAt ?? '');
+      }
+      return res;
+    } catch {
+      return null;
+    } finally {
+      this.syncing = false;
+    }
+  }
+
+  markRemoteOrders(orders = []) {
+    for (const o of orders) {
+      if (o?.id) this.syncedOrderUpdatedAt.set(o.id, o.updatedAt ?? o.createdAt ?? '');
+    }
+  }
+
+  reset() {
+    this.syncedAvailabilityIds.clear();
+    this.syncedOrderUpdatedAt.clear();
+  }
 }

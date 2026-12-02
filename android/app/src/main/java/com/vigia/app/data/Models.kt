@@ -152,8 +152,12 @@ data class RuntimeProductState(
     val available: Boolean? = null,
     val eligible: Boolean? = null,
     val seller: String? = null,
+    val sellerId: String? = null,
     val delivery: String? = null,
     val freight: Double? = null,
+    val reputationLevel: String? = null,
+    val powerSellerStatus: String? = null,
+    val eligibilityReason: String? = null,
     val error: String? = null,
     val observation: String? = null,
     val lastCheckedAt: String? = null,
@@ -226,6 +230,72 @@ data class PurchaseClaimItem(
     val finishedAt: String? = null,
 )
 
+@Immutable
+@Serializable
+data class PurchaseOrderLine(
+    val productId: String = "",
+    val itemId: String? = null,
+    val code: String? = null,
+    val name: String = "",
+    val url: String = "",
+    val quantity: Int = 1,
+    val unitCents: Long? = null,
+)
+
+@Immutable
+@Serializable
+data class PurchaseOrderEntry(
+    val id: String,
+    val pcId: String = "",
+    val store: String = "",
+    val status: String = "",
+    val createdAt: String = "",
+    val updatedAt: String = "",
+    val items: List<PurchaseOrderLine> = emptyList(),
+    val payment: String? = null,
+    val paid: Boolean = false,
+    val code: String? = null,
+    val subtotalCents: Long? = null,
+    val shippingCents: Long? = null,
+    val totalCents: Long? = null,
+    val message: String = "",
+)
+
+@Immutable
+@Serializable
+data class AvailabilityHistoryProduct(
+    val id: String = "",
+    val store: String = "",
+    val name: String? = null,
+    val title: String? = null,
+    val code: String? = null,
+    val url: String? = null,
+    val price: Double? = null,
+    val freight: Double? = null,
+    val seller: String? = null,
+    val sellerId: String? = null,
+    val delivery: String? = null,
+    val reputationLevel: String? = null,
+    val powerSellerStatus: String? = null,
+    val quantity: Int? = null,
+    val target: Double? = null,
+)
+
+@Immutable
+@Serializable
+data class AvailabilityHistoryEntry(
+    val id: String,
+    val type: String = "DISPONIBILIDADE_CONFIRMADA",
+    val productId: String = "",
+    val at: String = "",
+    val product: AvailabilityHistoryProduct = AvailabilityHistoryProduct(),
+)
+
+@Serializable
+data class AvailabilityHistoryResponse(
+    val entries: List<AvailabilityHistoryEntry> = emptyList(),
+)
+
 @Serializable
 data class RuntimeStateResponse(
     val runtime: List<RuntimeProductState> = emptyList(),
@@ -233,6 +303,7 @@ data class RuntimeStateResponse(
     val monitoring: MonitoringSchedule = MonitoringSchedule(),
     val recentEvents: List<NotificationEventItem> = emptyList(),
     val recentPurchases: List<PurchaseClaimItem> = emptyList(),
+    val purchaseOrders: List<PurchaseOrderEntry> = emptyList(),
 )
 
 @Immutable

@@ -8,11 +8,13 @@ import com.google.firebase.messaging.FirebaseMessaging
 import com.vigia.app.BuildConfig
 import com.vigia.app.data.ApiException
 import com.vigia.app.data.ApkUpdater
+import com.vigia.app.data.AvailabilityHistoryEntry
 import com.vigia.app.data.MonitoringSchedule
 import com.vigia.app.data.NotificationEventItem
 import com.vigia.app.data.PcDevice
 import com.vigia.app.data.ProductItem
 import com.vigia.app.data.PurchaseClaimItem
+import com.vigia.app.data.PurchaseOrderEntry
 import com.vigia.app.data.QrPayload
 import com.vigia.app.data.RuntimeProductState
 import com.vigia.app.data.SessionStore
@@ -52,6 +54,8 @@ data class VigiaUiState(
     val monitoring: MonitoringSchedule = MonitoringSchedule(),
     val recentEvents: List<NotificationEventItem> = emptyList(),
     val recentPurchases: List<PurchaseClaimItem> = emptyList(),
+    val purchaseOrders: List<PurchaseOrderEntry> = emptyList(),
+    val availabilityHistory: List<AvailabilityHistoryEntry> = emptyList(),
     val incomingShareUrl: String? = null,
     val availableUpdate: UpdateManifest? = null,
     val statusMessage: String? = null,
@@ -245,8 +249,10 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
                 // Busca dados e runtime em paralelo
                 val userDataDeferred = async { api.getUserData() }
                 val runtimeDeferred = async { api.getRuntimeState() }
+                val historyDeferred = async { runCatching { api.getAvailabilityHistory() }.getOrNull() }
                 val userData = userDataDeferred.await()
                 val runtime = runtimeDeferred.await()
+                val history = historyDeferred.await()
                 _uiState.update {
                     it.copy(
                         products = userData.products,
@@ -257,6 +263,8 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
                         monitoring = runtime.monitoring,
                         recentEvents = runtime.recentEvents,
                         recentPurchases = runtime.recentPurchases,
+                        purchaseOrders = runtime.purchaseOrders,
+                        availabilityHistory = history?.entries ?: it.availabilityHistory,
                         errorMessage = null,
                     )
                 }
@@ -516,7 +524,7 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
                     "config_updated" -> {
                         refreshConfigOnlyDebounced()
                     }
-                    "purchase_updated", "notification_event" -> {
+                    "purchase_updated", "notification_event", "history_updated" -> {
                         refreshAll()
                     }
                 }

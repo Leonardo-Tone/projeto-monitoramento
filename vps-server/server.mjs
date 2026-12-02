@@ -727,7 +727,36 @@ export function createVpsServer({
             monitoring: db.computeMonitoringSchedule(session.user.id),
             recentEvents: db.listNotificationEvents(session.user.id, { limit: 30 }),
             recentPurchases: db.listPurchaseClaims(session.user.id, { limit: 30 }),
+            purchaseOrders: db.listPurchaseOrders(session.user.id, { limit: 50 }),
           });
+        }
+
+        if (req.method === 'GET' && url.pathname === '/api/availability-history') {
+          const productId = url.searchParams.get('productId')?.trim() || null;
+          const limit = Number(url.searchParams.get('limit') ?? 200);
+          return sendJson(200, {
+            entries: db.listAvailabilityHistory(session.user.id, { productId, limit }),
+          });
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/history/sync') {
+          if (session.deviceType === 'android') {
+            return sendJson(403, { error: 'Apenas computadores podem sincronizar histórico de monitoramento.' });
+          }
+          const body = await readJsonBody(req, 1024 * 1024);
+          const pcId = String(body.pcId ?? session.deviceLabel ?? '').trim();
+          const resSync = db.syncHistoryAndOrders(session.user.id, pcId, {
+            availabilityEntries: Array.isArray(body.availabilityEntries) ? body.availabilityEntries : [],
+            purchaseOrders: Array.isArray(body.purchaseOrders) ? body.purchaseOrders : [],
+          });
+          if (resSync.syncedAvailability > 0 || resSync.syncedOrders > 0) {
+            emitUserEvent(session.user.id, 'history_updated', {
+              pcId,
+              syncedAvailability: resSync.syncedAvailability,
+              syncedOrders: resSync.syncedOrders,
+            });
+          }
+          return sendJson(200, { ok: true, ...resSync });
         }
 
         if (req.method === 'PATCH' && url.pathname === '/api/runtime/deltas') {

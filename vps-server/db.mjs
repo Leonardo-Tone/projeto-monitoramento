@@ -162,25 +162,46 @@ export function openDatabase(dbPath) {
 
     CREATE INDEX IF NOT EXISTS idx_notification_events_dedupe
       ON notification_events (user_id, dedupe_key, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS availability_history (
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      entry_id TEXT NOT NULL,
+      product_id TEXT NOT NULL,
+      event_type TEXT NOT NULL DEFAULT '',
+      at TEXT NOT NULL,
+      entry_json TEXT NOT NULL,
+      PRIMARY KEY (user_id, entry_id)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_availability_history_lookup
+      ON availability_history (user_id, product_id, at DESC);
+
+    CREATE TABLE IF NOT EXISTS purchase_orders (
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      order_id TEXT NOT NULL,
+      pc_id TEXT NOT NULL DEFAULT '',
+      store TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      order_json TEXT NOT NULL,
+      PRIMARY KEY (user_id, order_id)
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_purchase_orders_lookup
+      ON purchase_orders (user_id, updated_at DESC);
   `);
 
   // Migração segura para bancos SQLite já existentes antes da Fase 1 Android
   try {
     db.exec("ALTER TABLE sessions ADD COLUMN device_type TEXT NOT NULL DEFAULT 'desktop'");
-  } catch {
-    // Coluna já existe
-  }
+  } catch {}
   try {
     db.exec("ALTER TABLE auth_codes ADD COLUMN device_type TEXT NOT NULL DEFAULT 'desktop'");
-  } catch {
-    // Coluna já existe
+  } catch {}
+  for (const col of ['title TEXT', 'image_url TEXT', 'seller_id TEXT', 'reputation_level TEXT', 'power_seller_status TEXT', 'eligibility_reason TEXT']) {
+    try { db.exec(`ALTER TABLE product_runtime_state ADD COLUMN ${col}`); } catch {}
   }
-  try {
-    db.exec("ALTER TABLE product_runtime_state ADD COLUMN title TEXT");
-  } catch {}
-  try {
-    db.exec("ALTER TABLE product_runtime_state ADD COLUMN image_url TEXT");
-  } catch {}
 
   const nowIso = () => new Date().toISOString();
 
@@ -744,16 +765,20 @@ export function openDatabase(dbPath) {
       db.exec('BEGIN IMMEDIATE');
       try {
         const selectStmt = db.prepare(`
-          SELECT product_id AS productId, title, image_url AS imageUrl, price, available, eligible, seller, delivery, freight, error, observation, last_checked_at AS lastCheckedAt
+          SELECT product_id AS productId, title, image_url AS imageUrl, price, available, eligible,
+                 seller, seller_id AS sellerId, delivery, freight, reputation_level AS reputationLevel,
+                 power_seller_status AS powerSellerStatus, eligibility_reason AS eligibilityReason,
+                 error, observation, last_checked_at AS lastCheckedAt
           FROM product_runtime_state
           WHERE user_id = ? AND product_id = ?
         `);
         const upsertStmt = db.prepare(`
           INSERT INTO product_runtime_state (
-            user_id, product_id, title, image_url, price, available, eligible, seller, delivery, freight,
+            user_id, product_id, title, image_url, price, available, eligible,
+            seller, seller_id, delivery, freight, reputation_level, power_seller_status, eligibility_reason,
             error, observation, last_checked_at, reported_by_pc_id, updated_at
           )
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(user_id, product_id) DO UPDATE SET
             title = excluded.title,
             image_url = excluded.image_url,
@@ -761,8 +786,12 @@ export function openDatabase(dbPath) {
             available = excluded.available,
             eligible = excluded.eligible,
             seller = excluded.seller,
+            seller_id = excluded.seller_id,
             delivery = excluded.delivery,
             freight = excluded.freight,
+            reputation_level = excluded.reputation_level,
+            power_seller_status = excluded.power_seller_status,
+            eligibility_reason = excluded.eligibility_reason,
             error = excluded.error,
             observation = excluded.observation,
             last_checked_at = excluded.last_checked_at,
@@ -778,26 +807,32 @@ export function openDatabase(dbPath) {
             if (typeof raw !== 'string' || !raw.startsWith('https://')) return null;
             return raw.slice(0, 1000);
           };
+          const optStr = (key, maxLen) => (key in item ? (item[key] === null ? null : String(item[key]).slice(0, maxLen)) : (prev[key] ?? null));
           const next = {
             productId,
-            title: 'title' in item ? (item.title === null ? null : String(item.title).slice(0, 300)) : (prev.title ?? null),
+            title: optStr('title', 300),
             imageUrl: 'imageUrl' in item ? sanitizeImage(item.imageUrl) : (prev.imageUrl ?? null),
             price: 'price' in item ? (item.price === null ? null : Number(item.price)) : (prev.price ?? null),
             available: 'available' in item ? (item.available === null ? null : (item.available ? 1 : 0)) : (prev.available ?? null),
             eligible: 'eligible' in item ? (item.eligible === null ? null : (item.eligible ? 1 : 0)) : (prev.eligible ?? null),
-            seller: 'seller' in item ? (item.seller === null ? null : String(item.seller).slice(0, 200)) : (prev.seller ?? null),
-            delivery: 'delivery' in item ? (item.delivery === null ? null : String(item.delivery).slice(0, 200)) : (prev.delivery ?? null),
+            seller: optStr('seller', 200),
+            sellerId: optStr('sellerId', 60),
+            delivery: optStr('delivery', 200),
             freight: 'freight' in item ? (item.freight === null ? null : Number(item.freight)) : (prev.freight ?? null),
-            error: 'error' in item ? (item.error === null ? null : String(item.error).slice(0, 300)) : (prev.error ?? null),
-            observation: 'observation' in item ? (item.observation === null ? null : String(item.observation).slice(0, 100)) : (prev.observation ?? null),
-            lastCheckedAt: 'lastCheckedAt' in item ? (item.lastCheckedAt === null ? null : String(item.lastCheckedAt).slice(0, 60)) : (prev.lastCheckedAt ?? now),
+            reputationLevel: optStr('reputationLevel', 40),
+            powerSellerStatus: optStr('powerSellerStatus', 40),
+            eligibilityReason: optStr('eligibilityReason', 300),
+            error: optStr('error', 300),
+            observation: optStr('observation', 100),
+            lastCheckedAt: optStr('lastCheckedAt', 60) ?? now,
           };
           if (next.price !== null && !Number.isFinite(next.price)) next.price = null;
           if (next.freight !== null && !Number.isFinite(next.freight)) next.freight = null;
 
           upsertStmt.run(
-            userId, productId, next.title, next.imageUrl, next.price, next.available, next.eligible, next.seller,
-            next.delivery, next.freight, next.error, next.observation, next.lastCheckedAt, safePcId, now
+            userId, productId, next.title, next.imageUrl, next.price, next.available, next.eligible,
+            next.seller, next.sellerId, next.delivery, next.freight, next.reputationLevel, next.powerSellerStatus, next.eligibilityReason,
+            next.error, next.observation, next.lastCheckedAt, safePcId, now
           );
           updated.push({
             ...next,
@@ -817,7 +852,9 @@ export function openDatabase(dbPath) {
 
     getRuntimeState(userId) {
       return db.prepare(`
-        SELECT product_id AS productId, title, image_url AS imageUrl, price, available, eligible, seller, delivery, freight,
+        SELECT product_id AS productId, title, image_url AS imageUrl, price, available, eligible,
+               seller, seller_id AS sellerId, delivery, freight, reputation_level AS reputationLevel,
+               power_seller_status AS powerSellerStatus, eligibility_reason AS eligibilityReason,
                error, observation, last_checked_at AS lastCheckedAt, reported_by_pc_id AS reportedByPcId, updated_at AS updatedAt
         FROM product_runtime_state
         WHERE user_id = ?
@@ -826,6 +863,136 @@ export function openDatabase(dbPath) {
         available: row.available === null ? null : Boolean(row.available),
         eligible: row.eligible === null ? null : Boolean(row.eligible),
       }));
+    },
+
+    // --- Histórico de Disponibilidade e Pedidos de Compra ---
+
+    syncHistoryAndOrders(userId, pcId, { availabilityEntries = [], purchaseOrders = [] } = {}) {
+      const safePcId = String(pcId ?? '').trim().slice(0, 100);
+      const now = nowIso();
+      let syncedAvailability = 0;
+      let syncedOrders = 0;
+
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        if (Array.isArray(availabilityEntries) && availabilityEntries.length > 0) {
+          const stmt = db.prepare(`
+            INSERT INTO availability_history (user_id, entry_id, product_id, event_type, at, entry_json)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id, entry_id) DO UPDATE SET
+              entry_json = excluded.entry_json,
+              at = excluded.at
+          `);
+          const recentDupStmt = db.prepare(`
+            SELECT entry_id FROM availability_history
+            WHERE user_id = ? AND product_id = ? AND event_type = ? AND at >= ? AND at <= ?
+            LIMIT 1
+          `);
+          for (const raw of availabilityEntries.slice(0, 300)) {
+            const entryId = String(raw?.id ?? '').trim().slice(0, 100);
+            const productId = String(raw?.productId ?? raw?.product?.id ?? '').trim().slice(0, 100);
+            if (!entryId || !productId || typeof raw !== 'object') continue;
+            const at = String(raw.at ?? now).slice(0, 60);
+            const type = String(raw.type ?? 'DISPONIBILIDADE_CONFIRMADA').slice(0, 80);
+            // Evita duplicar registro global quando múltiplos PCs confirmam a mesma disponibilidade em janela de 3 min
+            const atMs = Date.parse(at);
+            if (Number.isFinite(atMs)) {
+              const dupWindowStart = new Date(atMs - 180_000).toISOString();
+              const dupWindowEnd = new Date(atMs + 180_000).toISOString();
+              const existingRecent = recentDupStmt.get(userId, productId, type, dupWindowStart, dupWindowEnd);
+              if (existingRecent && existingRecent.entry_id !== entryId) continue;
+            }
+            stmt.run(userId, entryId, productId, type, at, JSON.stringify(raw));
+            syncedAvailability++;
+          }
+          db.prepare(`
+            DELETE FROM availability_history
+            WHERE user_id = ? AND entry_id NOT IN (
+              SELECT entry_id FROM availability_history
+              WHERE user_id = ?
+              ORDER BY at DESC
+              LIMIT 500
+            )
+          `).run(userId, userId);
+        }
+
+        if (Array.isArray(purchaseOrders) && purchaseOrders.length > 0) {
+          const stmt = db.prepare(`
+            INSERT INTO purchase_orders (user_id, order_id, pc_id, store, status, created_at, updated_at, order_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id, order_id) DO UPDATE SET
+              pc_id = excluded.pc_id,
+              status = excluded.status,
+              updated_at = excluded.updated_at,
+              order_json = excluded.order_json
+          `);
+          for (const raw of purchaseOrders.slice(0, 100)) {
+            const orderId = String(raw?.id ?? '').trim().slice(0, 100);
+            if (!orderId || typeof raw !== 'object') continue;
+            const store = String(raw.store ?? '').slice(0, 30);
+            const status = String(raw.status ?? '').slice(0, 40);
+            const createdAt = String(raw.createdAt ?? now).slice(0, 60);
+            const updatedAt = String(raw.updatedAt ?? createdAt).slice(0, 60);
+            stmt.run(userId, orderId, safePcId, store, status, createdAt, updatedAt, JSON.stringify({ ...raw, pcId: raw.pcId || safePcId }));
+            syncedOrders++;
+          }
+          db.prepare(`
+            DELETE FROM purchase_orders
+            WHERE user_id = ? AND order_id NOT IN (
+              SELECT order_id FROM purchase_orders
+              WHERE user_id = ?
+              ORDER BY updated_at DESC
+              LIMIT 100
+            )
+          `).run(userId, userId);
+        }
+
+        db.exec('COMMIT');
+        return { syncedAvailability, syncedOrders };
+      } catch (err) {
+        try { db.exec('ROLLBACK'); } catch {}
+        throw err;
+      }
+    },
+
+    listAvailabilityHistory(userId, { productId = null, limit = 200 } = {}) {
+      const safeLimit = Math.max(1, Math.min(500, Number(limit) || 200));
+      const rows = productId
+        ? db.prepare(`
+            SELECT entry_json AS entryJson
+            FROM availability_history
+            WHERE user_id = ? AND product_id = ?
+            ORDER BY at DESC
+            LIMIT ?
+          `).all(userId, String(productId), safeLimit)
+        : db.prepare(`
+            SELECT entry_json AS entryJson
+            FROM availability_history
+            WHERE user_id = ?
+            ORDER BY at DESC
+            LIMIT ?
+          `).all(userId, safeLimit);
+      const out = [];
+      for (const r of rows) {
+        try { out.push(JSON.parse(r.entryJson)); } catch {}
+      }
+      return out;
+    },
+
+    listPurchaseOrders(userId, { limit = 50 } = {}) {
+      const safeLimit = Math.max(1, Math.min(100, Number(limit) || 50));
+      const rows = db.prepare(`
+        SELECT order_json AS orderJson
+        FROM purchase_orders
+        WHERE user_id = ?
+        ORDER BY updated_at DESC
+        LIMIT ?
+      `).all(userId, safeLimit);
+      const out = [];
+      for (const r of rows) {
+        try { out.push(JSON.parse(r.orderJson)); } catch {}
+      }
+      return out;
     },
 
     // --- Lock Atômico de Compra Multi-PC (Purchase Claim) ---

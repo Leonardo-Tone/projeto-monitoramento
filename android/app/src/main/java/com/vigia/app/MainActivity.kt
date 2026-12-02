@@ -26,10 +26,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Devices
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.ShoppingBag
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -57,6 +58,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.vigia.app.notifications.AlarmDispatcher
 import com.vigia.app.notifications.ExtremeAlarmService
+import com.vigia.app.ui.AvailabilityHistoryContent
 import com.vigia.app.ui.LoginScreen
 import com.vigia.app.ui.ProductsScreen
 import com.vigia.app.ui.QrPairingScreen
@@ -255,15 +257,22 @@ private fun VigiaRoot(viewModel: VigiaViewModel) {
                                     NavigationBarItem(
                                         selected = selectedTab == 1,
                                         onClick = { selectedTab = 1 },
-                                        icon = { Icon(Icons.Default.Devices, contentDescription = "Status") },
-                                        label = { Text("PCs & Histórico") },
+                                        icon = { Icon(Icons.Default.History, contentDescription = "Histórico") },
+                                        label = { Text("Histórico") },
                                         colors = navItemColors,
                                     )
                                     NavigationBarItem(
                                         selected = selectedTab == 2,
                                         onClick = { selectedTab = 2 },
+                                        icon = { Icon(Icons.Default.ShoppingBag, contentDescription = "Compras") },
+                                        label = { Text("Compras") },
+                                        colors = navItemColors,
+                                    )
+                                    NavigationBarItem(
+                                        selected = selectedTab == 3,
+                                        onClick = { selectedTab = 3 },
                                         icon = { Icon(Icons.Default.Settings, contentDescription = "Configurações") },
-                                        label = { Text("Configurações") },
+                                        label = { Text("Configs") },
                                         colors = navItemColors,
                                     )
                                 }
@@ -283,11 +292,16 @@ private fun VigiaRoot(viewModel: VigiaViewModel) {
                                     state = state,
                                     onToggleMonitoring = viewModel::toggleMonitoring,
                                     onRefresh = viewModel::refreshAll,
+                                    onOpenGlobalHistory = { selectedTab = 1 },
                                     onSaveProduct = viewModel::upsertProduct,
                                     onRemoveProduct = viewModel::removeProduct,
                                     onConsumeShareUrl = viewModel::consumeIncomingShareUrl,
                                 )
-                                1 -> StatusHistoryScreen(
+                                1 -> AvailabilityHistoryContent(
+                                    entries = state.availabilityHistory,
+                                    onRefresh = viewModel::refreshAll,
+                                )
+                                2 -> StatusHistoryScreen(
                                     state = state,
                                     onRefresh = viewModel::refreshAll,
                                 )

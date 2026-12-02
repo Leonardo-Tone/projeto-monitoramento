@@ -444,4 +444,26 @@ export class AuthClient {
       body: { productId, eventType, dedupeKey, title, body, payload, level, extra },
     });
   }
+
+  async syncHistoryAndOrders({ pcId, availabilityEntries = [], purchaseOrders = [] }) {
+    if (!this.authenticated || (!availabilityEntries.length && !purchaseOrders.length)) return null;
+    return this.request('/api/history/sync', {
+      method: 'POST',
+      body: { pcId, availabilityEntries, purchaseOrders },
+    });
+  }
+
+  async getAvailabilityHistory({ productId = null, limit = 500 } = {}) {
+    if (!this.authenticated) return null;
+    const qs = new URLSearchParams();
+    if (productId) qs.set('productId', productId);
+    if (limit) qs.set('limit', String(limit));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return this.request(`/api/availability-history${suffix}`);
+  }
+
+  async getRuntimeState() {
+    if (!this.authenticated) return null;
+    return this.request('/api/runtime/state');
+  }
 }

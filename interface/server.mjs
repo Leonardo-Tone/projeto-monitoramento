@@ -13,7 +13,7 @@ import { recoverAbandonedAmazonLock } from './server/amazon-lock.mjs';
 import { AuthClient, loadLocalEnv } from './server/auth-client.mjs';
 import { AutoUpdater } from './server/updater.mjs';
 import { BrowserTestRunner } from './server/browser-tests.mjs';
-import { loadOrCreatePcId, collectProfilesStatus, RuntimeDeltaBatcher, VpsSseClient, defaultPcName } from './server/vps-realtime.mjs';
+import { loadOrCreatePcId, collectProfilesStatus, RuntimeDeltaBatcher, VpsSseClient, HistorySyncTracker, defaultPcName } from './server/vps-realtime.mjs';
 import { generateQrMatrix } from './server/qr-svg.mjs';
 import { apiVersion } from './panel-api.mjs';
 
@@ -102,6 +102,7 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
   let heartbeatTimer=null;
   let sseClient=null;
   let deltaBatcher=null;
+  let historyTracker=null;
   try {
     let registryRecovered=false;
     const registry=await loadRegistry(dataDirectory,{onRecovery:()=>{registryRecovered=true;}});
@@ -118,6 +119,9 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
       onProductsDisarmed:()=>syncToVps().catch(()=>{}),
       onObservation:(product)=>{deltaBatcher?.queue(product);},
       onAlertEvent:(event,product,shouldNotify)=>{
+        if(authClientRef?.authenticated){
+          void historyTracker?.syncFromRegistry(service.registry);
+        }
         if(!shouldNotify||!authClientRef?.authenticated)return;
         const priceLabel=product?.price!=null?` · R$ ${product.price.toFixed(2).replace('.',',')}`:'';
         const storeLabel=product?.store==='amazon'?'Amazon':'Mercado Livre';
@@ -131,11 +135,17 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
         }).catch(()=>{});
       },
       claimPurchase:({productId,details})=>authClientRef?.authenticated?authClientRef.claimPurchase({productId,pcId,details}):Promise.resolve({granted:true,offline:true}),
-      completePurchaseClaim:(claimId,payload)=>authClientRef?.authenticated?authClientRef.completePurchaseClaim(claimId,{...payload,pcId}):Promise.resolve(null),
+      completePurchaseClaim:async(claimId,payload)=>{
+        if(!authClientRef?.authenticated)return null;
+        const res=await authClientRef.completePurchaseClaim(claimId,{...payload,pcId});
+        void historyTracker?.syncFromRegistry(service.registry);
+        return res;
+      },
     });
     const clearAccountLocalState=async()=>{
       sseClient?.stop();
       deltaBatcher?.reset();
+      historyTracker?.reset();
       service.setMonitoringSchedule(null);
       service.registry.products=[];
       service.settings=defaults();
@@ -158,6 +168,7 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
     const authClient=new AuthClient({dataDirectory,vpsUrl,fetchImpl:authFetch,now:authNow,offlineGraceMs,onSessionRevoked:handleSessionRevoked,tokenCodec});
     authClientRef=authClient;
     deltaBatcher=new RuntimeDeltaBatcher({pcId,authClient,debounceMs:deltaDebounceMs});
+    historyTracker=new HistorySyncTracker({pcId,authClient});
     await authClient.init();
     const browserTests=browserTestRunner??new BrowserTestRunner({projectRoot:root,dataDirectory,appVersion});
     await browserTests.init();
@@ -204,6 +215,28 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
       }
       service.registry.ownerUserId=userId;
     };
+    const pullRemotePurchaseOrders=async()=>{
+      if(!authClient.authenticated||authClient.offlineMode||isServiceBusy())return;
+      try {
+        const rt=await authClient.getRuntimeState();
+        const remoteOrders=Array.isArray(rt?.purchaseOrders)?rt.purchaseOrders:[];
+        if(!remoteOrders.length)return;
+        historyTracker?.markRemoteOrders(remoteOrders);
+        const byId=new Map((service.registry.purchaseOrders??[]).map(o=>[o.id,o]));
+        let changed=false;
+        for(const ro of remoteOrders){
+          if(!ro?.id)continue;
+          const cur=byId.get(ro.id);
+          const roTs=String(ro.updatedAt??ro.createdAt??'');
+          const curTs=String(cur?.updatedAt??cur?.createdAt??'');
+          if(!cur||roTs>curTs){byId.set(ro.id,ro);changed=true;}
+        }
+        if(changed){
+          service.registry.purchaseOrders=[...byId.values()].sort((a,b)=>String(a.createdAt??'').localeCompare(String(b.createdAt??''))).slice(-100);
+          await save(service.registry);
+        }
+      } catch {}
+    };
     const sendPcHeartbeatNow=async()=>{
       if(!authClient.authenticated||authClient.offlineMode)return null;
       try {
@@ -213,6 +246,8 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
         for(const p of service.registry.products){
           if(p.lastCheckedAt||p.imageUrl||p.title)deltaBatcher?.queue(p);
         }
+        await historyTracker?.syncFromRegistry(service.registry);
+        void pullRemotePurchaseOrders();
         return hb;
       } catch {
         return null;
@@ -244,6 +279,8 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
           }
         } else if(eventName==='monitoring_schedule'){
           void applyMonitoringScheduleEvent(payload);
+        } else if(eventName==='history_updated'&&payload?.pcId&&payload.pcId!==pcId&&Number(payload.syncedOrders)>0){
+          void pullRemotePurchaseOrders();
         }
       },
     });
@@ -418,7 +455,26 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
         }
         if(req.method==='GET'&&url.pathname==='/api/availability-history'){
           if(authClient.enabled&&!authClient.authenticated)return json(401,{error:'Faça login com sua conta Google para continuar.'});
-          return json(200,{entries:service.registry.availabilityHistory.filter(row=>!url.searchParams.get('productId')||row.productId===url.searchParams.get('productId')).slice().reverse()});
+          const filterProductId=url.searchParams.get('productId')||null;
+          const localEntries=service.registry.availabilityHistory.filter(row=>!filterProductId||row.productId===filterProductId);
+          if(authClient.authenticated&&!authClient.offlineMode){
+            try {
+              const remote=await authClient.getAvailabilityHistory({productId:filterProductId,limit:500});
+              if(Array.isArray(remote?.entries)){
+                const merged=new Map();
+                for(const item of remote.entries){if(item?.id)merged.set(item.id,item);}
+                for(const item of localEntries){
+                  if(!item?.id||merged.has(item.id))continue;
+                  const itemMs=Date.parse(item.at);
+                  const dup=Number.isFinite(itemMs)&&[...merged.values()].some(r=>r.productId===item.productId&&Math.abs(Date.parse(r.at)-itemMs)<=180000);
+                  if(!dup)merged.set(item.id,item);
+                }
+                const sorted=[...merged.values()].sort((a,b)=>String(b.at??'').localeCompare(String(a.at??'')));
+                return json(200,{entries:sorted});
+              }
+            } catch {}
+          }
+          return json(200,{entries:localEntries.slice().reverse()});
         }
         if(req.method==='GET'&&url.pathname==='/api/admin/allowlist'){
           if(!authClient.authenticated)return json(401,{error:'Faça login para continuar.'});
@@ -563,7 +619,7 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
             }
           }
           else if(req.method==='POST'&&url.pathname==='/api/notifications/test')await service.notify({id:randomBytes(16).toString('hex'),title:'Vigia · teste de notificação',message:'Os alertas de disponibilidade e Pix aparecem nas notificações do Windows.'});
-          else if(req.method==='POST'&&/^\/api\/purchases\/[^/]+\/resolve$/.test(url.pathname)){await service.purchases.resolve(safeDecodeParam(url.pathname.split('/')[3]));shouldSync=true;}
+          else if(req.method==='POST'&&/^\/api\/purchases\/[^/]+\/resolve$/.test(url.pathname)){await service.purchases.resolve(safeDecodeParam(url.pathname.split('/')[3]));shouldSync=true;void historyTracker?.syncFromRegistry(service.registry);}
           else if(req.method==='POST'&&/^\/api\/accounts\/(amazon|ml)\/(monitor|purchase)\/(open|close)$/.test(url.pathname)) {
             const [,,,store,purpose,operation]=url.pathname.split('/');
             if(operation==='open')await service.openLogin(store,purpose);else await service.closeLogin(store,purpose);
@@ -577,8 +633,8 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
       } catch(error) {if(!res.headersSent)json(error.status??500,{error:error.status?error.message:'Não foi possível concluir a solicitação: '+error.message});else res.end();}
     });
     server.requestTimeout=30000;
-    return {server,service,authClient,updater,browserTests,pcId,deltaBatcher,sseClient,async close(){if(heartbeatTimer){clearInterval(heartbeatTimer);heartbeatTimer=null;}sseClient?.stop();deltaBatcher?.reset();await browserTests.close();await service.close();await mutationQueue;server.closeAllConnections();if(server.listening)await new Promise(resolve=>server.close(resolve));await unlock();}};
-  } catch(error){if(heartbeatTimer){clearInterval(heartbeatTimer);heartbeatTimer=null;}sseClient?.stop();deltaBatcher?.reset();await unlock();throw error;}
+    return {server,service,authClient,updater,browserTests,pcId,deltaBatcher,historyTracker,sseClient,async close(){if(heartbeatTimer){clearInterval(heartbeatTimer);heartbeatTimer=null;}sseClient?.stop();deltaBatcher?.reset();historyTracker?.reset();await browserTests.close();await service.close();await mutationQueue;server.closeAllConnections();if(server.listening)await new Promise(resolve=>server.close(resolve));await unlock();}};
+  } catch(error){if(heartbeatTimer){clearInterval(heartbeatTimer);heartbeatTimer=null;}sseClient?.stop();deltaBatcher?.reset();historyTracker?.reset();await unlock();throw error;}
 }
 
 if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href){

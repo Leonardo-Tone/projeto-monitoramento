@@ -134,6 +134,15 @@ class VigiaApiClient(
         return json.decodeFromString(raw)
     }
 
+    suspend fun getAvailabilityHistory(productId: String? = null, limit: Int = 250): AvailabilityHistoryResponse {
+        val query = buildList {
+            if (!productId.isNullOrBlank()) add("productId=${URLEncoder.encode(productId, "UTF-8")}")
+            add("limit=$limit")
+        }.joinToString("&")
+        val raw = executeJson("/api/availability-history?$query")
+        return json.decodeFromString(raw)
+    }
+
     suspend fun controlMonitoring(
         action: String? = null,
         intervalSeconds: Int? = null,

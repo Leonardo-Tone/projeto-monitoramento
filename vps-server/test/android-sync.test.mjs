@@ -536,3 +536,93 @@ test('Security hardening: blocks deviceType spoofing, closes SSE on device revok
     await app.close();
   }
 });
+
+test('Global availability history (with 3-min multi-PC dedupe) and purchase orders sync strictly on event', async () => {
+  const { app, baseUrl } = await startTestVps({
+    oauthExchange: async () => ({ googleSub: 'sub-hist', email: 'admin@gmail.com', name: 'Admin', picture: '' }),
+  });
+
+  try {
+    const pc = await loginAs(baseUrl, { deviceLabel: 'PC-Hist', deviceType: 'desktop' });
+    const pcHeaders = { Authorization: `Bearer ${pc.sessionToken}`, 'Content-Type': 'application/json' };
+
+    const qr = await (await fetch(`${baseUrl}/api/devices/pairing-token`, {
+      method: 'POST', headers: pcHeaders, body: JSON.stringify({ pcId: 'pc-1' }),
+    })).json();
+    const mob = await loginAs(baseUrl, { callback: 'vigia://auth/callback', deviceLabel: 'Pixel', deviceType: 'android' });
+    await fetch(`${baseUrl}/api/devices/pair`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${mob.sessionToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: qr.token, deviceName: 'Pixel' }),
+    });
+    const androidHeaders = { Authorization: `Bearer ${mob.sessionToken}` };
+
+    // PC-1 sincroniza entrada de disponibilidade + ordem de compra
+    const sync1 = await (await fetch(`${baseUrl}/api/history/sync`, {
+      method: 'POST',
+      headers: pcHeaders,
+      body: JSON.stringify({
+        pcId: 'pc-1',
+        availabilityEntries: [{
+          id: 'ah-1',
+          at: '2026-12-02T12:00:00.000Z',
+          productId: 'prod-1',
+          productName: 'Placa de Vídeo RTX',
+          store: 'amazon',
+          url: 'https://www.amazon.com.br/dp/B0000001',
+          price: 2499.9,
+          freight: 0,
+          seller: 'Amazon.com.br',
+          delivery: 'Amazon',
+          product: { maxPrice: 2600, maxFreight: 0 },
+        }],
+        purchaseOrders: [{
+          id: 'po-1',
+          store: 'amazon',
+          status: 'awaiting_pix_payment',
+          paymentMethod: 'pix',
+          pixCode: '00020126580014br.gov.bcb.pix',
+          totalPriceCents: 249990,
+          totalQuantity: 1,
+          items: [{ id: 'prod-1', name: 'Placa de Vídeo RTX', quantity: 1, unitPriceCents: 249990 }],
+          createdAt: '2026-12-02T12:00:05.000Z',
+          updatedAt: '2026-12-02T12:00:05.000Z',
+        }],
+      }),
+    })).json();
+    assert.equal(sync1.ok, true);
+    assert.equal(sync1.syncedAvailability, 1);
+    assert.equal(sync1.syncedOrders, 1);
+
+    // PC-2 detecta a mesma disponibilidade 45s depois com outro ID -> deduplicado pela janela de 3 min!
+    const sync2 = await (await fetch(`${baseUrl}/api/history/sync`, {
+      method: 'POST',
+      headers: pcHeaders,
+      body: JSON.stringify({
+        pcId: 'pc-2',
+        availabilityEntries: [{
+          id: 'ah-2-dup',
+          at: '2026-12-02T12:00:45.000Z',
+          productId: 'prod-1',
+          productName: 'Placa de Vídeo RTX',
+          store: 'amazon',
+          price: 2499.9,
+        }],
+      }),
+    })).json();
+    assert.equal(sync2.syncedAvailability, 0);
+
+    // Android lê histórico global e filtrado por produto + ordens em /api/runtime/state
+    const histRes = await (await fetch(`${baseUrl}/api/availability-history?productId=prod-1`, { headers: androidHeaders })).json();
+    assert.equal(histRes.entries.length, 1);
+    assert.equal(histRes.entries[0].id, 'ah-1');
+    assert.equal(histRes.entries[0].seller, 'Amazon.com.br');
+
+    const rtRes = await (await fetch(`${baseUrl}/api/runtime/state`, { headers: androidHeaders })).json();
+    assert.equal(rtRes.purchaseOrders.length, 1);
+    assert.equal(rtRes.purchaseOrders[0].id, 'po-1');
+    assert.equal(rtRes.purchaseOrders[0].pixCode, '00020126580014br.gov.bcb.pix');
+  } finally {
+    await app.close();
+  }
+});
