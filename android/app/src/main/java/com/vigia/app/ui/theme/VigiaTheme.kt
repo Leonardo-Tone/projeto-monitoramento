@@ -1,17 +1,16 @@
 package com.vigia.app.ui.theme
 
 import android.app.Activity
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
@@ -21,6 +20,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalView
@@ -182,6 +182,9 @@ fun VigiaTheme(
     }
 }
 
+private val CardShape = RoundedCornerShape(12.dp)
+private val PillShape = RoundedCornerShape(999.dp)
+
 @Composable
 fun VigiaCard(
     modifier: Modifier = Modifier,
@@ -189,15 +192,14 @@ fun VigiaCard(
     borderColor: Color = VigiaThemeColors.current.line,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    Card(
-        modifier = modifier,
-        shape = RoundedCornerShape(12.dp),
-        colors = CardDefaults.cardColors(containerColor = containerColor),
-        border = BorderStroke(1.dp, borderColor),
-        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
-    ) {
-        Column(modifier = Modifier.padding(16.dp), content = content)
-    }
+    Column(
+        modifier = modifier
+            .clip(CardShape)
+            .background(containerColor, CardShape)
+            .border(1.dp, borderColor, CardShape)
+            .padding(16.dp),
+        content = content,
+    )
 }
 
 @Composable
@@ -207,17 +209,16 @@ fun VigiaPill(
     contentColor: Color,
     modifier: Modifier = Modifier,
 ) {
-    Surface(
-        modifier = modifier,
-        shape = RoundedCornerShape(999.dp),
-        color = backgroundColor,
+    Box(
+        modifier = modifier
+            .background(backgroundColor, PillShape)
+            .padding(horizontal = 10.dp, vertical = 4.dp),
     ) {
         Text(
             text = text,
             color = contentColor,
             style = MaterialTheme.typography.labelSmall,
             fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
         )
     }
 }

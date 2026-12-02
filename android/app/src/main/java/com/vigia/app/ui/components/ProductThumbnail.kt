@@ -3,14 +3,14 @@ package com.vigia.app.ui.components
 import android.content.Context
 import android.graphics.BitmapFactory
 import android.util.LruCache
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -20,6 +20,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -33,40 +34,56 @@ import com.vigia.app.ui.theme.VigiaThemeColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Request
+import java.util.Collections
+
+private val ThumbShape = RoundedCornerShape(8.dp)
 
 private object ThumbnailMemoryCache {
-    // 8 MB de cache Lru em RAM para miniaturas já decodificadas
-    val cache = object : LruCache<String, ImageBitmap>(8 * 1024 * 1024) {
+    val cache = object : LruCache<String, ImageBitmap>(10 * 1024 * 1024) {
         override fun sizeOf(key: String, value: ImageBitmap): Int {
             return (value.width * value.height * 4).coerceAtLeast(1024)
         }
     }
+    private val failedUrls = Collections.synchronizedSet(HashSet<String>())
 
     suspend fun load(context: Context, url: String): ImageBitmap? {
-        if (!url.startsWith("https://")) return null
+        if (!url.startsWith("https://") || failedUrls.contains(url)) return null
         cache.get(url)?.let { return it }
         return withContext(Dispatchers.IO) {
             runCatching {
                 val req = Request.Builder().url(url).get().build()
                 HttpClients.apiClient(context).newCall(req).execute().use { res ->
-                    if (!res.isSuccessful) return@use null
+                    if (!res.isSuccessful) {
+                        failedUrls.add(url)
+                        return@use null
+                    }
                     val bytes = res.body?.bytes() ?: return@use null
-                    if (bytes.isEmpty() || bytes.size > 4 * 1024 * 1024) return@use null
+                    if (bytes.isEmpty() || bytes.size > 4 * 1024 * 1024) {
+                        failedUrls.add(url)
+                        return@use null
+                    }
 
-                    // Calcula inSampleSize para decodificar direto em ~160px (economiza 90% de RAM e GPU)
                     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
                     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
                     var sample = 1
-                    while (bounds.outWidth / sample > 240 || bounds.outHeight / sample > 240) {
+                    while (bounds.outWidth / sample > 200 || bounds.outHeight / sample > 200) {
                         sample *= 2
                     }
-                    val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
-                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
-                        ?.asImageBitmap()
-                    if (bmp != null) {
-                        cache.put(url, bmp)
+                    val decodeOpts = BitmapFactory.Options().apply {
+                        inSampleSize = sample
+                        inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
                     }
-                    bmp
+                    val rawBmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
+                    if (rawBmp != null) {
+                        // Faz upload prévio para textura da GPU ainda na thread de IO!
+                        rawBmp.prepareToDraw()
+                        val imgBmp = rawBmp.asImageBitmap()
+                        cache.put(url, imgBmp)
+                        imgBmp
+                    } else {
+                        failedUrls.add(url)
+                        null
+                    }
                 }
             }.getOrNull()
         }
@@ -95,34 +112,36 @@ fun ProductThumbnail(
         }
     }
 
-    Surface(
-        modifier = modifier.size(size),
-        shape = RoundedCornerShape(8.dp),
-        color = Color.White,
-        border = BorderStroke(1.dp, colors.line),
-    ) {
-        val loaded = bitmap
-        if (loaded != null) {
+    val loaded = bitmap
+    if (loaded != null) {
+        Box(
+            modifier = modifier
+                .size(size)
+                .clip(ThumbShape)
+                .background(Color.White, ThumbShape)
+                .border(1.dp, colors.line, ThumbShape),
+        ) {
             Image(
                 bitmap = loaded,
                 contentDescription = null,
                 contentScale = ContentScale.Fit,
                 modifier = Modifier.fillMaxSize(),
             )
-        } else {
-            Surface(
-                color = if (isAmazon) Color(0xFF232F3E) else Color(0xFFFFE600),
-                modifier = Modifier.fillMaxSize(),
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Text(
-                        text = if (isAmazon) "a" else "m",
-                        color = if (isAmazon) Color(0xFFFF9900) else Color(0xFF2D3277),
-                        fontWeight = FontWeight.ExtraBold,
-                        style = MaterialTheme.typography.titleMedium,
-                    )
-                }
-            }
+        }
+    } else {
+        Box(
+            modifier = modifier
+                .size(size)
+                .background(if (isAmazon) Color(0xFF232F3E) else Color(0xFFFFE600), ThumbShape)
+                .border(1.dp, colors.line, ThumbShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text(
+                text = if (isAmazon) "a" else "m",
+                color = if (isAmazon) Color(0xFFFF9900) else Color(0xFF2D3277),
+                fontWeight = FontWeight.ExtraBold,
+                style = MaterialTheme.typography.titleMedium,
+            )
         }
     }
 }

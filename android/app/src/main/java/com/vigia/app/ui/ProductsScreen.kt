@@ -173,175 +173,166 @@ fun ProductsScreen(
     }
 
     Box(modifier = modifier.fillMaxSize().background(colors.surface)) {
-        Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-            VigiaCard(
-                modifier = Modifier.fillMaxWidth(),
-                containerColor = bannerBg,
-                borderColor = bannerBorder,
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            MonitoringStatusDot(
-                                running = state.monitoring.running,
-                                activeColor = colors.green,
-                                idleColor = colors.muted,
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = if (state.monitoring.running) "Monitoramento ativo" else "Monitoramento pausado",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold,
-                                color = if (state.monitoring.running) colors.green else colors.ink,
-                            )
+        LazyColumn(
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(
+                start = 16.dp,
+                end = 16.dp,
+                top = 16.dp,
+                bottom = 88.dp,
+            ),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.fillMaxSize(),
+        ) {
+            item(key = "header_controls", contentType = "header") {
+                Column {
+                    VigiaCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        containerColor = bannerBg,
+                        borderColor = bannerBorder,
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    MonitoringStatusDot(
+                                        running = state.monitoring.running,
+                                        activeColor = colors.green,
+                                        idleColor = colors.muted,
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        text = if (state.monitoring.running) "Monitoramento ativo" else "Monitoramento pausado",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (state.monitoring.running) colors.green else colors.ink,
+                                    )
+                                }
+                                Spacer(Modifier.height(4.dp))
+                                val activePcs = state.monitoring.activePcCount
+                                val effSec = (state.monitoring.effectiveIntervalMs / 1000L).coerceAtLeast(1L)
+                                Text(
+                                    text = if (activePcs > 1) {
+                                        "$activePcs PCs online · ~${effSec}s efetivos (${state.monitoring.intervalSeconds}s/PC)"
+                                    } else {
+                                        "$activePcs PC online · intervalo ${state.monitoring.intervalSeconds}s"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.secondary,
+                                )
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(onClick = onRefresh) {
+                                    Icon(Icons.Default.Refresh, contentDescription = "Atualizar", tint = colors.secondary)
+                                }
+                                Button(
+                                    onClick = onToggleMonitoring,
+                                    shape = RoundedCornerShape(8.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = if (state.monitoring.running) colors.error else colors.accentFill,
+                                        contentColor = Color.White,
+                                    ),
+                                ) {
+                                    Icon(
+                                        imageVector = if (state.monitoring.running) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(if (state.monitoring.running) "Pausar" else "Iniciar")
+                                }
+                            }
                         }
-                        Spacer(Modifier.height(4.dp))
-                        val activePcs = state.monitoring.activePcCount
-                        val effSec = (state.monitoring.effectiveIntervalMs / 1000L).coerceAtLeast(1L)
-                        Text(
-                            text = if (activePcs > 1) {
-                                "$activePcs PCs online · ~${effSec}s efetivos (${state.monitoring.intervalSeconds}s/PC)"
-                            } else {
-                                "$activePcs PC online · intervalo ${state.monitoring.intervalSeconds}s"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = colors.secondary,
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val chipColors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = colors.ink,
+                            selectedLabelColor = colors.paper,
+                            containerColor = colors.paper,
+                            labelColor = colors.secondary,
+                        )
+                        FilterChip(
+                            selected = storeFilter == "all",
+                            onClick = { storeFilter = "all" },
+                            label = { Text("Todas (${state.products.size})") },
+                            colors = chipColors,
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = storeFilter == "all",
+                                borderColor = colors.line,
+                            ),
+                        )
+                        FilterChip(
+                            selected = storeFilter == "amazon",
+                            onClick = { storeFilter = "amazon" },
+                            label = { Text("Amazon") },
+                            colors = chipColors,
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = storeFilter == "amazon",
+                                borderColor = colors.line,
+                            ),
+                        )
+                        FilterChip(
+                            selected = storeFilter == "ml",
+                            onClick = { storeFilter = "ml" },
+                            label = { Text("Mercado Livre") },
+                            colors = chipColors,
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = storeFilter == "ml",
+                                borderColor = colors.line,
+                            ),
                         )
                     }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = onRefresh) {
-                            Icon(Icons.Default.Refresh, contentDescription = "Atualizar", tint = colors.secondary)
-                        }
-                        Button(
-                            onClick = onToggleMonitoring,
-                            shape = RoundedCornerShape(8.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = if (state.monitoring.running) colors.error else colors.accentFill,
-                                contentColor = Color.White,
-                            ),
-                        ) {
-                            Icon(
-                                imageVector = if (state.monitoring.running) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp),
-                            )
-                            Spacer(Modifier.width(4.dp))
-                            Text(if (state.monitoring.running) "Pausar" else "Iniciar")
-                        }
-                    }
+
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = search,
+                        onValueChange = { search = it },
+                        placeholder = { Text("Buscar produto…", color = colors.muted) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(4.dp))
                 }
             }
 
-            Spacer(Modifier.height(12.dp))
-
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                val chipColors = FilterChipDefaults.filterChipColors(
-                    selectedContainerColor = colors.ink,
-                    selectedLabelColor = colors.paper,
-                    containerColor = colors.paper,
-                    labelColor = colors.secondary,
-                )
-                FilterChip(
-                    selected = storeFilter == "all",
-                    onClick = { storeFilter = "all" },
-                    label = { Text("Todas (${state.products.size})") },
-                    colors = chipColors,
-                    border = FilterChipDefaults.filterChipBorder(
-                        enabled = true,
-                        selected = storeFilter == "all",
-                        borderColor = colors.line,
-                    ),
-                )
-                FilterChip(
-                    selected = storeFilter == "amazon",
-                    onClick = { storeFilter = "amazon" },
-                    label = { Text("Amazon") },
-                    colors = chipColors,
-                    border = FilterChipDefaults.filterChipBorder(
-                        enabled = true,
-                        selected = storeFilter == "amazon",
-                        borderColor = colors.line,
-                    ),
-                )
-                FilterChip(
-                    selected = storeFilter == "ml",
-                    onClick = { storeFilter = "ml" },
-                    label = { Text("Mercado Livre") },
-                    colors = chipColors,
-                    border = FilterChipDefaults.filterChipBorder(
-                        enabled = true,
-                        selected = storeFilter == "ml",
-                        borderColor = colors.line,
-                    ),
-                )
-            }
-
-            Spacer(Modifier.height(8.dp))
-            OutlinedTextField(
-                value = search,
-                onValueChange = { search = it },
-                placeholder = { Text("Buscar produto…", color = colors.muted) },
-                singleLine = true,
-                shape = RoundedCornerShape(8.dp),
-                modifier = Modifier.fillMaxWidth(),
-            )
-            Spacer(Modifier.height(12.dp))
-
-            AnimatedContent(
-                targetState = storeFilter,
-                transitionSpec = {
-                    val forward = (storeTabOrder[targetState] ?: 0) >= (storeTabOrder[initialState] ?: 0)
-                    val inAnim = fadeIn(tween(180)) + slideInHorizontally(tween(200)) { if (forward) it / 8 else -it / 8 }
-                    val outAnim = fadeOut(tween(120)) + slideOutHorizontally(tween(140)) { if (forward) -it / 10 else it / 10 }
-                    inAnim togetherWith outAnim
-                },
-                label = "store_filter_transition",
-                modifier = Modifier.fillMaxSize(),
-            ) { currentFilter ->
-                val listForTab = remember(filteredProducts, currentFilter) {
-                    if (currentFilter == "all") filteredProducts
-                    else filteredProducts.filter { it.store == currentFilter }
+            if (filteredProducts.isEmpty()) {
+                item(key = "empty_state", contentType = "empty") {
+                    VigiaCard(modifier = Modifier.fillMaxWidth()) {
+                        Text(
+                            text = "Nenhum produto no radar",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.ink,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = "Toque no botão + para cadastrar ou use Compartilhar no app da Amazon / Mercado Livre.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.muted,
+                        )
+                    }
                 }
-                if (listForTab.isEmpty()) {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        VigiaCard(modifier = Modifier.fillMaxWidth()) {
-                            Text(
-                                text = "Nenhum produto no radar",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = colors.ink,
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            Text(
-                                text = "Toque no botão + para cadastrar ou use Compartilhar no app da Amazon / Mercado Livre.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.muted,
-                            )
-                        }
-                    }
-                } else {
-                    LazyColumn(
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.fillMaxSize(),
-                    ) {
-                        items(
-                            items = listForTab,
-                            key = { it.id },
-                            contentType = { "product_card" },
-                        ) { product ->
-                            ProductCard(
-                                product = product,
-                                runtime = state.runtimeByProductId[product.id],
-                                onEdit = onEditProduct,
-                                onDelete = onDeleteProduct,
-                            )
-                        }
-                        item(key = "bottom_spacer", contentType = "spacer") { Spacer(Modifier.height(76.dp)) }
-                    }
+            } else {
+                items(
+                    items = filteredProducts,
+                    key = { it.id },
+                    contentType = { "product_card" },
+                ) { product ->
+                    ProductCard(
+                        product = product,
+                        runtime = state.runtimeByProductId[product.id],
+                        onEdit = onEditProduct,
+                        onDelete = onDeleteProduct,
+                    )
                 }
             }
         }
