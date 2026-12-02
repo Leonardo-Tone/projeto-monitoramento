@@ -47,15 +47,17 @@ export function summarizeCycleOutcome(entries) {
   return {ids:okIds,ok:okIds.length>0&&!hasBlockingFailure};
 }
 
-export async function startAmazon({projectRoot,dataDirectory,products,signal,onResult,onEvent,onStatus,onCycle=()=>{},onDiagnostic=()=>{},consultar=null,settings,withMonitoringRead=work=>work(),getProducts=null,registerRecheck=()=>{},onCaptcha=null}) {
+export async function startAmazon({projectRoot,dataDirectory,products,signal,onResult,onEvent,onStatus,onCycle=()=>{},onDiagnostic=()=>{},consultar=null,settings,withMonitoringRead=work=>work(),getProducts=null,registerRecheck=()=>{},onCaptcha=null,intervalSeconds=15,initialDelayMs=0}) {
   if(signal.aborted)return;
+  const safeIntervalSec=Math.max(15,Math.min(120,Math.round(Number(intervalSeconds)||15)));
+  const safeInitialDelayMs=Math.max(0,Math.round(Number(initialDelayMs)||0));
   const recovery=await recoverAbandonedAmazonLock(dataDirectory);
   if(recovery.activePid)throw new Error(`A Amazon já está sendo usada pelo processo ${recovery.activePid}. O monitor ativo foi preservado.`);
   if(recovery.recovered)onStatus('starting','Registro de execução anterior da Amazon recuperado. Iniciando o monitor…');
   const core=join(projectRoot,'Amazon','amazon-monitor-core','src');
   const [{Monitor},{FileStore},{consultarAod,AodError},{validarConfig}]=await Promise.all([
     moduleAt(core,'monitor.mjs'),moduleAt(core,'store.mjs'),moduleAt(core,'client.mjs'),moduleAt(core,'config.mjs')]);
-  const config=validarConfig({schemaVersion:1,intervalSeconds:15,maxConcurrency:3,timeoutMs:12000,maxConsecutiveFailures:3,confirmationCycles:2,
+  const config=validarConfig({schemaVersion:1,intervalSeconds:safeIntervalSec,maxConcurrency:3,timeoutMs:12000,maxConsecutiveFailures:3,confirmationCycles:2,
     products:products.map(p=>({asin:p.code,name:p.name||p.title||p.code,enabled:true,categories:settings?.amazon.onlyAmazon?['AMAZON_DIRETA']:['AMAZON_DIRETA','TERCEIRO_ENVIO_AMAZON','TERCEIRO_ENVIO_PROPRIO'],target:{maxPriceCents:p.target==null?null:Math.round(p.target*100),priceBasis:'NORMAL',includeShipping:false}}))});
   const store=new FileStore(join(dataDirectory,'amazon'));
   let transport, amazonPage, fetchImpl;
@@ -65,7 +67,7 @@ export async function startAmazon({projectRoot,dataDirectory,products,signal,onR
   registerRecheck(product=>{recheckQueue.push(product);});
   // Interruptible waits preserve the core scheduler while making Stop responsive.
   const sleep=ms=>new Promise(resolve=>{if(signal.aborted)return resolve();const finish=()=>{clearTimeout(timer);signal.removeEventListener('abort',finish);resolve();};const timer=setTimeout(finish,ms);signal.addEventListener('abort',finish,{once:true});});
-  const runningMessage='Monitoramento ativo · atualizações a cada 15 s';
+  const runningMessage=`Monitoramento ativo · atualizações a cada ${safeIntervalSec} s`;
   const clearAmazonPages=()=>{amazonPage=null;fetchImpl=null;};
   if(!consultar){
     onStatus('starting','Preparando o perfil Chrome de monitoramento Amazon…');
@@ -221,6 +223,11 @@ export async function startAmazon({projectRoot,dataDirectory,products,signal,onR
     if(transport)await withMonitoringRead(()=>transport.start());
     await monitor.preparar();
     if(signal.aborted)return;
+    if(safeInitialDelayMs>0){
+      onStatus('running',`Aguardando defasagem multi-PC (${Math.round(safeInitialDelayMs/1000)} s)…`);
+      await sleep(safeInitialDelayMs);
+      if(signal.aborted)return;
+    }
     await monitor.executar({seconds:Infinity});
   } finally {signal.removeEventListener('abort',abort);try{await store.fechar();}finally{await transport?.close();}}
 }
@@ -267,11 +274,16 @@ export async function collectMLProducts({traditional,catalogs,productPage,catalo
   return results;
 }
 
-export async function startML({projectRoot,dataDirectory,products,signal,onResult,onStatus,onCycle=()=>{},onDiagnostic=()=>{},withMonitoringRead=work=>work(),getProducts=null,settings,registerRecheck=()=>{},onCaptcha=null,transport:customTransport=null,prepareTab=prepararAba,consultProduct=consultarProduto,consultCatalog=consultarCatalogo}) {
+export async function startML({projectRoot,dataDirectory,products,signal,onResult,onStatus,onCycle=()=>{},onDiagnostic=()=>{},withMonitoringRead=work=>work(),getProducts=null,settings,registerRecheck=()=>{},onCaptcha=null,transport:customTransport=null,prepareTab=prepararAba,consultProduct=consultarProduto,consultCatalog=consultarCatalogo,intervalSeconds=15,getIntervalMs=null,initialDelayMs=0}) {
   let productPage,catalogPage;
   const networkByPage=new WeakMap();
   const parseMetadata=createMetadataParser(projectRoot);
-  const runningMessage='Monitoramento ativo · atualizações a cada 15 s';
+  const resolveIntervalMs=()=>{
+    const raw=typeof getIntervalMs==='function'?getIntervalMs():(Number(intervalSeconds)||15)*1000;
+    return Math.max(15_000,Math.min(120_000,Math.round(raw||15_000)));
+  };
+  const safeInitialDelayMs=Math.max(0,Math.round(Number(initialDelayMs)||0));
+  const runningMessage=`Monitoramento ativo · atualizações a cada ${Math.round(resolveIntervalMs()/1000)} s`;
   const clearPages=()=>{productPage=null;catalogPage=null;};
   const transport=customTransport??monitoringRecovery({store:'ml',projectRoot,dataDirectory,signal,settings,products,onStatus,onDiagnostic,runningMessage,clearPages});
   // Fila de produtos que precisam de re-verificação instantânea.
@@ -330,6 +342,11 @@ export async function startML({projectRoot,dataDirectory,products,signal,onResul
     if(signal.aborted)return;
     await withMonitoringRead(()=>transport.start());
     if(signal.aborted)return;
+    if(safeInitialDelayMs>0){
+      onStatus('running',`Aguardando defasagem multi-PC (${Math.round(safeInitialDelayMs/1000)} s)…`);
+      await new Promise(resolve=>{const finish=()=>{clearTimeout(timer);signal.removeEventListener('abort',finish);resolve();};const timer=setTimeout(finish,safeInitialDelayMs);signal.addEventListener('abort',finish,{once:true});if(signal.aborted)finish();});
+      if(signal.aborted)return;
+    }
     let next=Date.now();
     onStatus('running',runningMessage);
     while(!signal.aborted){
@@ -411,8 +428,9 @@ export async function startML({projectRoot,dataDirectory,products,signal,onResul
         continue;
       }
       onCycle(summarizeCycleOutcome(results.map(result=>({ok:result.ok,product:result.product,error:result.erro}))));
-      next+=15_000;
-      if(next<Date.now()+500)next+=Math.ceil((Date.now()+500-next)/15_000)*15_000;
+      const cycleIntervalMs=resolveIntervalMs();
+      next+=cycleIntervalMs;
+      if(next<Date.now()+500)next+=Math.ceil((Date.now()+500-next)/cycleIntervalMs)*cycleIntervalMs;
       await new Promise(resolve=>{const finish=()=>{clearTimeout(timer);signal.removeEventListener('abort',finish);resolve();};const timer=setTimeout(finish,Math.max(0,next-Date.now()));signal.addEventListener('abort',finish,{once:true});if(signal.aborted)finish();});
     }
   } finally {await transport.close();}

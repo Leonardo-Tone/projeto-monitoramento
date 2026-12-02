@@ -23,10 +23,11 @@ const active=status=>['starting','running','reconnecting','stopping'].includes(s
 
 export class MonitoringService {
 
-  constructor({registry,save,projectRoot,dataDirectory,adapters={amazon:startAmazon,ml:startML},loginOpener=openAccountLogin,captchaOpener=openProductCaptcha,notifier=notifySystem,purchaseRunner,onProductsDisarmed=null}) {
+  constructor({registry,save,projectRoot,dataDirectory,adapters={amazon:startAmazon,ml:startML},loginOpener=openAccountLogin,captchaOpener=openProductCaptcha,notifier=notifySystem,purchaseRunner,onProductsDisarmed=null,onObservation=null,onAlertEvent=null,claimPurchase=null,completePurchaseClaim=null}) {
 
-    Object.assign(this,{registry,save,projectRoot,dataDirectory,adapters,loginOpener,captchaOpener,notifier,onProductsDisarmed});
+    Object.assign(this,{registry,save,projectRoot,dataDirectory,adapters,loginOpener,captchaOpener,notifier,onProductsDisarmed,onObservation,onAlertEvent});
     this.activeCaptcha=null;
+    this.monitoringSchedule=null;
 
     // Callbacks que os adaptadores registram para re-verificação instantânea.
     this.recheckHandlers=new Map();
@@ -47,8 +48,26 @@ export class MonitoringService {
 
     this.purchases=new PurchaseManager({registry,save,projectRoot,dataDirectory,runner:purchaseRunner,getSettings:()=>this.settings,getProducts:()=>registry.products,
 
-      getExpectedStores:()=>['amazon','ml'].filter(store=>registry.products.some(p=>p.store===store)),isPurchaseProfileOpen:()=>['amazon/purchase','ml/purchase'].some(key=>this.logins.has(key)||this.loginTasks.has(key)),notify:notice=>this.notify(notice),onProductsDisarmed:()=>this.onProductsDisarmed?.(),pauseMonitoring:signal=>this.monitorGate.pause(signal)});
+      getExpectedStores:()=>['amazon','ml'].filter(store=>registry.products.some(p=>p.store===store)),isPurchaseProfileOpen:()=>['amazon/purchase','ml/purchase'].some(key=>this.logins.has(key)||this.loginTasks.has(key)),notify:notice=>this.notify(notice),onProductsDisarmed:()=>this.onProductsDisarmed?.(),claimPurchase,completePurchaseClaim,pauseMonitoring:signal=>this.monitorGate.pause(signal)});
 
+  }
+
+  setMonitoringSchedule(schedule) {
+    this.monitoringSchedule=schedule&&typeof schedule==='object'?schedule:null;
+  }
+
+  getIntervalSeconds() {
+    const fromSchedule=Number(this.monitoringSchedule?.intervalSeconds);
+    if(Number.isInteger(fromSchedule)&&fromSchedule>=15&&fromSchedule<=120)return fromSchedule;
+    const fromSettings=Number(this.settings?.monitoring?.intervalSeconds);
+    if(Number.isInteger(fromSettings)&&fromSettings>=15&&fromSettings<=120)return fromSettings;
+    return 15;
+  }
+
+  getInitialDelayMs(pcId=null) {
+    if(!this.monitoringSchedule?.slots||!pcId)return 0;
+    const slot=this.monitoringSchedule.slots.find(s=>s.pcId===pcId);
+    return slot&&Number.isFinite(slot.offsetMs)?Math.max(0,Math.round(slot.offsetMs)):0;
   }
 
   state() {
@@ -278,12 +297,13 @@ export class MonitoringService {
     if(product.store==='ml')void this.log.observation(product,qualified,{runId:this.runId,cycle:this.cycleSequence.ml}).catch(e=>{this.storageError=e.message;void this.stop();});
 
     this.events=this.events.slice(-100);this.registry.events=this.events;
+    try{this.onObservation?.(product,qualified);}catch{}
 
     this.save(this.registry).catch(e=>{this.storageError='Falha ao salvar dados: '+e.message;void this.stop();});
 
   }
 
-  start() {
+  start({pcId=null}={}) {
 
     if(this.storageError)throw new Error(this.storageError);
 
@@ -296,6 +316,8 @@ export class MonitoringService {
     if(this.purchases.state().busy)throw new Error('Aguarde a compra em andamento.');
 
     this.purchases.resetCycles();this.runId=randomUUID();this.cycleSequence={amazon:0,ml:0};
+    const intervalSeconds=this.getIntervalSeconds();
+    const initialDelayMs=this.getInitialDelayMs(pcId);
 
     for(const store of ['amazon','ml']) {
 
@@ -308,6 +330,9 @@ export class MonitoringService {
       this.shops[store]={status:'starting',message:'Iniciando…'};
 
       const promise=Promise.resolve().then(()=>this.adapters[store]({projectRoot:this.projectRoot,dataDirectory:this.dataDirectory,products:structuredClone(products),settings:structuredClone(this.settings),signal:controller.signal,
+        intervalSeconds,
+        getIntervalMs:()=>this.getIntervalSeconds()*1000,
+        initialDelayMs,
 
         getProducts:()=>this.prepareCycle(store),
 
@@ -467,6 +492,9 @@ export class MonitoringService {
 
     const shouldNotify=product?.alert&&(product.target!=null?event.type==='ALVO_ATINGIDO':event.type==='DISPONIBILIDADE_CONFIRMADA');
     if(shouldNotify)void this.notify({id:event.id,title:product.target!=null?'Vigia · preço limite atingido':'Vigia · produto disponível',message:`${product.name||product.title||product.code} · ${product.store==='amazon'?'Amazon':'Mercado Livre'}${product.price!=null?' · R$ '+product.price.toFixed(2).replace('.',','):''}`}).catch(e=>{this.storageError=e.message;});
+    if(shouldNotify||['ALVO_ATINGIDO','DISPONIBILIDADE_CONFIRMADA'].includes(event.type)){
+      try{this.onAlertEvent?.(event,product,shouldNotify);}catch{}
+    }
 
     this.save(this.registry).catch(e=>{this.storageError=e.message;void this.stop();});
 

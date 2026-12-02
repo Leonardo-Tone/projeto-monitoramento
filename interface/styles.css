@@ -1474,4 +1474,62 @@ body:has(dialog[open]) { overflow: hidden; }
   .bt-test-card { flex-direction: column; }
   .bt-test-actions { width: 100%; align-items: stretch; }
 }
+.devices-interval-row, .devices-actions {
+  display: flex;
+  gap: 10px;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  margin-top: 8px;
+}
+.devices-interval-row .field {
+  flex: 1 1 160px;
+  margin: 0;
+}
+.devices-meta {
+  display: block;
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.qr-box {
+  margin-top: 14px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--control);
+  background: #ffffff;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+.qr-svg {
+  width: 220px;
+  height: 220px;
+  shape-rendering: crispEdges;
+  background: #ffffff;
+}
+.paired-devices-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+.paired-device-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--control);
+  background: var(--surface);
+}
+.paired-device-info strong {
+  display: block;
+  font-size: 13.5px;
+}
+.paired-device-info small {
+  color: var(--muted);
+  font-size: 12px;
+}
 

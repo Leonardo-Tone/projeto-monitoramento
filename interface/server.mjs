@@ -13,6 +13,8 @@ import { recoverAbandonedAmazonLock } from './server/amazon-lock.mjs';
 import { AuthClient, loadLocalEnv } from './server/auth-client.mjs';
 import { AutoUpdater } from './server/updater.mjs';
 import { BrowserTestRunner } from './server/browser-tests.mjs';
+import { loadOrCreatePcId, collectProfilesStatus, RuntimeDeltaBatcher, VpsSseClient, defaultPcName } from './server/vps-realtime.mjs';
+import { generateQrMatrix } from './server/qr-svg.mjs';
 import { apiVersion } from './panel-api.mjs';
 
 const directory=dirname(fileURLToPath(import.meta.url));
@@ -20,7 +22,7 @@ const projectRoot=resolve(process.env.MONITOR_PROJECT_ROOT??join(directory,'..')
 const defaultData=join(directory,'.data');
 const appVersion=JSON.parse(await readFile(join(directory,'package.json'),'utf8')).version;
 
-const SYNC_INPUT_FIELDS = ['id', 'store', 'url', 'name', 'target', 'quantity', 'alert', 'auto', 'expectedSellerId'];
+const SYNC_INPUT_FIELDS = ['id', 'store', 'url', 'name', 'target', 'quantity', 'alert', 'auto', 'expectedSellerId', 'notificationLevel'];
 const PRODUCT_ID_RE = /^[a-zA-Z0-9-]{1,64}$/;
 const LOCAL_STATE_TTL_MS = 5 * 60 * 1000;
 
@@ -95,20 +97,46 @@ export function applyRemoteUserData(service, remoteData) {
   return true;
 }
 
-export async function createApplication({dataDirectory=defaultData,adapters,referenceProducts,root=projectRoot,loginOpener,notifier,purchaseRunner,vpsUrl=process.env.VIGIA_VPS_URL??'',authFetch,authNow,offlineGraceMs,heartbeatIntervalMs=60_000,updateTargetDirectory=directory,currentVersion,onRestart,tokenCodec=null,onAuthComplete=null,desktopMode=process.env.VIGIA_DESKTOP==='1',browserTestRunner=null}={}) {
+export async function createApplication({dataDirectory=defaultData,adapters,referenceProducts,root=projectRoot,loginOpener,notifier,purchaseRunner,vpsUrl=process.env.VIGIA_VPS_URL??'',authFetch,authNow,offlineGraceMs,heartbeatIntervalMs=60_000,updateTargetDirectory=directory,currentVersion,onRestart,tokenCodec=null,onAuthComplete=null,desktopMode=process.env.VIGIA_DESKTOP==='1',browserTestRunner=null,enableRealtimeSse=true,deltaDebounceMs=1500}={}) {
   const unlock=await lockService(dataDirectory);
   let heartbeatTimer=null;
+  let sseClient=null;
+  let deltaBatcher=null;
   try {
     let registryRecovered=false;
     const registry=await loadRegistry(dataDirectory,{onRecovery:()=>{registryRecovered=true;}});
     const save=registryWriter(dataDirectory);
+    const pcId=await loadOrCreatePcId(dataDirectory);
     if(registryRecovered&&vpsUrl){
       registry.needsRemoteRecovery=true;
       await save(registry);
     }
     let syncToVps=async()=>null;
-    const service=new MonitoringService({registry,save,projectRoot:root,dataDirectory,adapters,loginOpener,notifier,purchaseRunner,onProductsDisarmed:()=>syncToVps().catch(()=>{})});
+    let authClientRef=null;
+    const service=new MonitoringService({
+      registry,save,projectRoot:root,dataDirectory,adapters,loginOpener,notifier,purchaseRunner,
+      onProductsDisarmed:()=>syncToVps().catch(()=>{}),
+      onObservation:(product)=>{deltaBatcher?.queue(product);},
+      onAlertEvent:(event,product,shouldNotify)=>{
+        if(!shouldNotify||!authClientRef?.authenticated)return;
+        const priceLabel=product?.price!=null?` · R$ ${product.price.toFixed(2).replace('.',',')}`:'';
+        const storeLabel=product?.store==='amazon'?'Amazon':'Mercado Livre';
+        void authClientRef.emitNotification({
+          productId:product?.id??event.productId??null,
+          eventType:event.type,
+          dedupeKey:`${event.type}:${product?.id??event.productId}:${product?.price??'na'}`,
+          title:event.type==='ALVO_ATINGIDO'?'Vigia · preço limite atingido':'Vigia · produto disponível',
+          body:`${product?.name||product?.title||product?.code||'Produto'} · ${storeLabel}${priceLabel}`,
+          payload:{store:product?.store??null,price:product?.price??null,seller:product?.seller??null,pcId},
+        }).catch(()=>{});
+      },
+      claimPurchase:({productId,details})=>authClientRef?.authenticated?authClientRef.claimPurchase({productId,pcId,details}):Promise.resolve({granted:true,offline:true}),
+      completePurchaseClaim:(claimId,payload)=>authClientRef?.authenticated?authClientRef.completePurchaseClaim(claimId,{...payload,pcId}):Promise.resolve(null),
+    });
     const clearAccountLocalState=async()=>{
+      sseClient?.stop();
+      deltaBatcher?.reset();
+      service.setMonitoringSchedule(null);
       service.registry.products=[];
       service.settings=defaults();
       service.registry.settings=service.settings;
@@ -128,6 +156,8 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
       await clearAccountLocalState();
     };
     const authClient=new AuthClient({dataDirectory,vpsUrl,fetchImpl:authFetch,now:authNow,offlineGraceMs,onSessionRevoked:handleSessionRevoked,tokenCodec});
+    authClientRef=authClient;
+    deltaBatcher=new RuntimeDeltaBatcher({pcId,authClient,debounceMs:deltaDebounceMs});
     await authClient.init();
     const browserTests=browserTestRunner??new BrowserTestRunner({projectRoot:root,dataDirectory,appVersion});
     await browserTests.init();
@@ -174,6 +204,46 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
       }
       service.registry.ownerUserId=userId;
     };
+    const sendPcHeartbeatNow=async()=>{
+      if(!authClient.authenticated||authClient.offlineMode)return null;
+      try {
+        const profilesStatus=await collectProfilesStatus({projectRoot:root,dataDirectory,service});
+        const hb=await authClient.sendPcHeartbeat({pcId,name:defaultPcName(),appVersion:currentVersion??appVersion,profilesStatus});
+        if(hb?.schedule)service.setMonitoringSchedule(hb.schedule);
+        return hb;
+      } catch {
+        return null;
+      }
+    };
+    const applyMonitoringScheduleEvent=async(schedule)=>{
+      if(!schedule||typeof schedule!=='object')return;
+      service.setMonitoringSchedule(schedule);
+      if(schedule.running===true&&!service.state().running&&!service.purchases.state().busy&&service.registry.products.length>0){
+        try { service.start({pcId}); } catch {}
+      } else if(schedule.running===false&&service.state().running){
+        await service.stop().catch(()=>{});
+      }
+    };
+    sseClient=new VpsSseClient({
+      authClient,
+      pcId,
+      onEvent:(eventName,payload)=>{
+        if(eventName==='config_updated'){
+          if(!isServiceBusy()&&!registry.needsRemoteRecovery){
+            void authClient.pullUserData().then(async remote=>{
+              if(remote?.exists&&remote.updatedAt!==lastAppliedRemoteUpdatedAt&&!isServiceBusy()){
+                if(applyRemoteUserData(service,remote)){
+                  lastAppliedRemoteUpdatedAt=remote.updatedAt??null;
+                  await save(service.registry);
+                }
+              }
+            }).catch(()=>{});
+          }
+        } else if(eventName==='monitoring_schedule'){
+          void applyMonitoringScheduleEvent(payload);
+        }
+      },
+    });
     if(authClient.authenticated&&!authClient.offlineMode){
       try {
         await ensureAccountOwner(authClient.session?.user?.id);
@@ -192,6 +262,8 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
           }
         }
       } catch {}
+      void sendPcHeartbeatNow();
+      if(enableRealtimeSse)sseClient.start();
       void updater.checkAndApply();
     }
     let heartbeatRunning=false;
@@ -210,6 +282,7 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
           if(hadPendingSync||authClient.pendingSync){
             await syncToVps();
           }
+          await sendPcHeartbeatNow();
           const remote=await authClient.pullUserData().catch(()=>null);
           if(remote?.exists&&remote.updatedAt!==lastAppliedRemoteUpdatedAt&&!service.state().running&&!service.purchases.state().busy){
             if(applyRemoteUserData(service,remote)){
@@ -310,6 +383,8 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
                 await syncToVps();
               }
             }
+            void sendPcHeartbeatNow();
+            if(enableRealtimeSse)sseClient.start();
             void updater.checkAndApply();
             if(typeof onAuthComplete==='function'){try{onAuthComplete(user);}catch{}}
             if(desktopMode){
@@ -326,7 +401,18 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
             return;
           }
         }
-        if(req.method==='GET'&&url.pathname==='/api/state')return json(200,{...sanitizedState(),auth:authClient.state(origin),update:updater.state(),token,apiVersion,appVersion});
+        if(req.method==='GET'&&url.pathname==='/api/state')return json(200,{...sanitizedState(),pcId,monitoringSchedule:service.monitoringSchedule,auth:authClient.state(origin),update:updater.state(),token,apiVersion,appVersion});
+        if(req.method==='GET'&&url.pathname==='/api/devices'){
+          if(!authClient.authenticated)return json(401,{error:'Faça login para gerenciar dispositivos.'});
+          try {
+            const [devRes,pcsRes]=await Promise.all([
+              authClient.listPairedDevices(),
+              authClient.listPcs().catch(()=>({pcs:[],schedule:service.monitoringSchedule})),
+            ]);
+            if(pcsRes?.schedule)service.setMonitoringSchedule(pcsRes.schedule);
+            return json(200,{pcId,devices:devRes?.devices??[],pcs:pcsRes?.pcs??[],schedule:pcsRes?.schedule??service.monitoringSchedule});
+          } catch(error){return json(error.status??400,{error:error.message});}
+        }
         if(req.method==='GET'&&url.pathname==='/api/availability-history'){
           if(authClient.enabled&&!authClient.authenticated)return json(401,{error:'Faça login com sua conta Google para continuar.'});
           return json(200,{entries:service.registry.availabilityHistory.filter(row=>!url.searchParams.get('productId')||row.productId===url.searchParams.get('productId')).slice().reverse()});
@@ -369,6 +455,35 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
             if(!isServiceBusy())await recoverRemoteRegistry();
           }else await syncToVps();
           return json(200,{...sanitizedState(),auth:authClient.state(origin),update:updater.state(),apiVersion});
+        }
+        if(req.method==='POST'&&url.pathname==='/api/devices/pairing-token'){
+          try {
+            const created=await authClient.createPairingToken(pcId);
+            const qrMatrix=generateQrMatrix(created.qrPayload);
+            return json(200,{...created,pcId,qrMatrix});
+          }catch(error){return json(error.status??400,{error:error.message});}
+        }
+        if(req.method==='DELETE'&&url.pathname.startsWith('/api/devices/')){
+          const deviceId=safeDecodeParam(url.pathname.slice('/api/devices/'.length));
+          try {return json(200,await authClient.revokePairedDevice(deviceId));}catch(error){return json(error.status??400,{error:error.message});}
+        }
+        if(req.method==='POST'&&url.pathname==='/api/monitoring/interval'){
+          const intervalSeconds=Number(input.intervalSeconds);
+          if(!Number.isInteger(intervalSeconds)||intervalSeconds<15||intervalSeconds>120){
+            return json(400,{error:'O intervalo deve ser um número inteiro entre 15 e 120 segundos.'});
+          }
+          try {
+            let schedule=null;
+            if(authClient.authenticated&&!authClient.offlineMode){
+              schedule=await authClient.setMonitoringControl({intervalSeconds,pcId});
+            }
+            if(schedule){
+              service.setMonitoringSchedule(schedule);
+            } else {
+              service.setMonitoringSchedule({...(service.monitoringSchedule??{}),intervalSeconds,intervalMs:intervalSeconds*1000});
+            }
+            return json(200,{ok:true,intervalSeconds,schedule:service.monitoringSchedule});
+          }catch(error){return json(error.status??400,{error:error.message});}
         }
         if(req.method==='POST'&&url.pathname==='/api/admin/allowlist'){
           try {return json(200,await authClient.adminAddEmail(input));}catch(error){return json(error.status??400,{error:error.message});}
@@ -430,10 +545,20 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
                 e.status=401;
                 throw e;
               }
+              if(!authClient.offlineMode){
+                const schedule=await authClient.setMonitoringControl({action:'start',pcId}).catch(()=>null);
+                if(schedule)service.setMonitoringSchedule(schedule);
+              }
             }
-            service.start();
+            service.start({pcId});
           }
-          else if(req.method==='POST'&&url.pathname==='/api/monitor/stop')await service.stop();
+          else if(req.method==='POST'&&url.pathname==='/api/monitor/stop'){
+            await service.stop();
+            if(authClient.authenticated&&!authClient.offlineMode){
+              const schedule=await authClient.setMonitoringControl({action:'stop',pcId}).catch(()=>null);
+              if(schedule)service.setMonitoringSchedule(schedule);
+            }
+          }
           else if(req.method==='POST'&&url.pathname==='/api/notifications/test')await service.notify({id:randomBytes(16).toString('hex'),title:'Vigia · teste de notificação',message:'Os alertas de disponibilidade e Pix aparecem nas notificações do Windows.'});
           else if(req.method==='POST'&&/^\/api\/purchases\/[^/]+\/resolve$/.test(url.pathname)){await service.purchases.resolve(safeDecodeParam(url.pathname.split('/')[3]));shouldSync=true;}
           else if(req.method==='POST'&&/^\/api\/accounts\/(amazon|ml)\/(monitor|purchase)\/(open|close)$/.test(url.pathname)) {
@@ -449,8 +574,8 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
       } catch(error) {if(!res.headersSent)json(error.status??500,{error:error.status?error.message:'Não foi possível concluir a solicitação: '+error.message});else res.end();}
     });
     server.requestTimeout=30000;
-    return {server,service,authClient,updater,browserTests,async close(){if(heartbeatTimer){clearInterval(heartbeatTimer);heartbeatTimer=null;}await browserTests.close();await service.close();await mutationQueue;server.closeAllConnections();if(server.listening)await new Promise(resolve=>server.close(resolve));await unlock();}};
-  } catch(error){if(heartbeatTimer){clearInterval(heartbeatTimer);heartbeatTimer=null;}await unlock();throw error;}
+    return {server,service,authClient,updater,browserTests,pcId,deltaBatcher,sseClient,async close(){if(heartbeatTimer){clearInterval(heartbeatTimer);heartbeatTimer=null;}sseClient?.stop();deltaBatcher?.reset();await browserTests.close();await service.close();await mutationQueue;server.closeAllConnections();if(server.listening)await new Promise(resolve=>server.close(resolve));await unlock();}};
+  } catch(error){if(heartbeatTimer){clearInterval(heartbeatTimer);heartbeatTimer=null;}sseClient?.stop();deltaBatcher?.reset();await unlock();throw error;}
 }
 
 if(process.argv[1]&&import.meta.url===pathToFileURL(resolve(process.argv[1])).href){

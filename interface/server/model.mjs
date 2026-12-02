@@ -43,6 +43,8 @@ export function productInput(input, existing = null) {
   const quantity=input.quantity??existing?.quantity??1;
   if(!Number.isInteger(quantity)||quantity<1||quantity>100)throw new Error('Quantidade deve ficar entre 1 e 100.');
   if(expectedSellerId!==null&&(typeof expectedSellerId!=='string'||!/^\d{1,20}$/.test(expectedSellerId))) throw new Error('O ID do vendedor deve conter apenas números.');
+  const rawNotifLevel=input.notificationLevel??existing?.notificationLevel;
+  if(rawNotifLevel!==undefined&&rawNotifLevel!==null&&!['inherit','normal','persistent','strong','extreme'].includes(rawNotifLevel)) throw new Error('Nível de notificação inválido.');
   return {
     ...(existing??{}),id:existing?.id??randomUUID(),store,name,...identity,catalog:identity.catalog??null,
     expectedSellerId:store==='ml'?expectedSellerId:null,
@@ -50,6 +52,7 @@ export function productInput(input, existing = null) {
     quantity,
     alert:input.alert??existing?.alert??false,
     auto:input.auto??existing?.auto??false,
+    ...(rawNotifLevel?{notificationLevel:rawNotifLevel}:{}),
     price:existing?.price??null,available:existing?.available??null,
     seller:existing?.seller??'Não informado',delivery:existing?.delivery??'Não informado',
     freight:existing?.freight??null,art:existing?.art??'box',sample:false,

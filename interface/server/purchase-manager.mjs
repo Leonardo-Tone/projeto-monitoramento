@@ -7,8 +7,8 @@ import { verifyPurchaseHistory } from './account-verification.mjs';
 const ordersPage=store=>store==='amazon'?'Meus Pedidos da Amazon':'Minhas compras';
 
 export class PurchaseManager {
-  constructor({registry,save,projectRoot,dataDirectory,getSettings,getProducts,getExpectedStores,isPurchaseProfileOpen,notify,onProductsDisarmed=null,runner=runPurchase,amazonRunner=runAmazonPurchase,verifyHistory=verifyPurchaseHistory,pauseMonitoring=async()=>()=>{}}) {
-    Object.assign(this,{registry,save,projectRoot,dataDirectory,getSettings,getProducts,getExpectedStores,isPurchaseProfileOpen,notify,onProductsDisarmed,runner,amazonRunner,verifyHistory,pauseMonitoring});
+  constructor({registry,save,projectRoot,dataDirectory,getSettings,getProducts,getExpectedStores,isPurchaseProfileOpen,notify,onProductsDisarmed=null,claimPurchase=null,completePurchaseClaim=null,runner=runPurchase,amazonRunner=runAmazonPurchase,verifyHistory=verifyPurchaseHistory,pauseMonitoring=async()=>()=>{}}) {
+    Object.assign(this,{registry,save,projectRoot,dataDirectory,getSettings,getProducts,getExpectedStores,isPurchaseProfileOpen,notify,onProductsDisarmed,claimPurchase,completePurchaseClaim,runner,amazonRunner,verifyHistory,pauseMonitoring});
     registry.purchaseOrders??=[];
     this.recoveredChanges=false;
     // Never repeat a request whose result could have reached the marketplace.
@@ -48,6 +48,24 @@ export class PurchaseManager {
     if(mlReady)for(const key of stores)this.consumed.set(key,this.cycles.get(key).sequence);
     if(!items.length)return;
     if(this.isPurchaseProfileOpen()){await this.notify({id:randomUUID(),title:'Vigia · perfil de compra em uso',message:'Encerre a preparação do perfil Compra para permitir a compra automática.'});return;}
+    const activeClaims=[];
+    if(typeof this.claimPurchase==='function'){
+      const claimedItems=[];
+      for(const item of items){
+        try {
+          const claim=await this.claimPurchase({productId:item.productId,details:{store:platform,quantity:item.quantity,target:item.target}});
+          if(claim?.granted===false)continue;
+          claimedItems.push(item);
+          if(claim?.claimId)activeClaims.push({claimId:claim.claimId,productId:item.productId});
+        } catch(err) {
+          if(err?.status===409)continue;
+          // Em falha de rede (VPS offline), segue com a trava local
+          claimedItems.push(item);
+        }
+      }
+      items=claimedItems;
+      if(!items.length)return;
+    }
     const method=settings[platform].purchase.paymentMethod??'pix';
     const conditional=method==='pix_with_discount';
     const order={id:randomUUID(),store:platform,status:'QUEUED',createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),items,message:'Pedido aguardando preparação no perfil Compra.',payment:conditional?null:method,paid:false};
@@ -84,6 +102,19 @@ export class PurchaseManager {
         await this.save(this.registry);
         if(disarmed)await Promise.resolve(this.onProductsDisarmed?.()).catch(()=>{});
         await this.notify({id:randomUUID(),title:card?'Vigia · pagamento confirmado':'Vigia · Pix gerado',message:`Pedido com ${order.items.length} produto(s), total R$ ${(order.totalCents/100).toFixed(2).replace('.',',')}.${card?'':' Revise o Pix no painel.'}`}).catch(error=>{order.notificationError=String(error.message).slice(0,200);});
+        if(typeof this.completePurchaseClaim==='function'&&activeClaims.length){
+          const claimStatus=card?'completed':'pix_pending';
+          const claimTitle=card?'Vigia · pagamento confirmado':'Vigia · Pix gerado';
+          const claimMsg=`Pedido com ${order.items.length} produto(s), total R$ ${(order.totalCents/100).toFixed(2).replace('.',',')}.`;
+          for(const c of activeClaims){
+            await Promise.resolve(this.completePurchaseClaim(c.claimId,{
+              status:claimStatus,
+              details:{store:platform,total:order.totalCents!=null?order.totalCents/100:null,pixCode:order.code??null},
+              title:claimTitle,
+              message:claimMsg,
+            })).catch(()=>{});
+          }
+        }
         if(Array.isArray(orderReferences)){
           order.historyVerification=await this.verifyHistory({
             store:platform,references:orderReferences,projectRoot:this.projectRoot,dataDirectory:this.dataDirectory,signal:this.controller.signal,
@@ -102,6 +133,16 @@ export class PurchaseManager {
         order.message=(/timed out|timeout/i.test(detail)?'Tempo limite de comunicação com o Chrome. Etapa: '+step:detail).slice(0,350)+(uncertain?' Verifique '+ordersPage(order.store)+'. Não haverá nova tentativa automática.':'');order.updatedAt=new Date().toISOString();
         await this.save(this.registry);
         await this.notify({id:randomUUID(),title:uncertain?'Vigia · confira o pedido':'Vigia · compra interrompida',message:order.message}).catch(()=>{});
+        if(typeof this.completePurchaseClaim==='function'&&activeClaims.length){
+          for(const c of activeClaims){
+            await Promise.resolve(this.completePurchaseClaim(c.claimId,{
+              status:'failed',
+              details:{store:platform,error:order.message},
+              title:uncertain?'Vigia · confira o pedido':'Vigia · compra interrompida',
+              message:order.message,
+            })).catch(()=>{});
+          }
+        }
       }finally{resumeMonitoring?.();}
     };
     this.task=Promise.resolve().then(work).catch(error=>{this.failure=String(error.message);order.message='Falha de persistência: '+this.failure;order.status='UNCERTAIN';}).finally(()=>{this.task=null;this.controller=null;});

@@ -1,9 +1,10 @@
 import { purchaseDefaults, validatePurchaseSettings } from './purchase-rules.mjs';
 export const reputationLevels=['1_red','2_orange','3_yellow','4_light_green','5_green'];
 export const reputationMedals=['silver','gold','platinum'];
+export const notificationLevels=['normal','persistent','strong','extreme'];
 export const defaults=()=>({amazon:{onlyAmazon:false,purchase:purchaseDefaults()},ml:{requireReputation:false,minReputation:'5_green',requireLeader:false,minLeader:'silver',matchMode:'all',purchase:purchaseDefaults()}});
 export function validateSettings(input) {
-  if(!input||Object.keys(input).some(k=>!['amazon','ml'].includes(k)))throw new Error('Configuração inválida.');
+  if(!input||Object.keys(input).some(k=>!['amazon','ml','monitoring','notifications'].includes(k)))throw new Error('Configuração inválida.');
   const amazon=input.amazon,raw=input.ml;
   const ml=raw?{...raw,requireLeader:raw.requireLeader??false,minLeader:raw.minLeader??'silver',matchMode:raw.matchMode??'all'}:null;
   // Migrate the previous combined selector without changing its meaning.
@@ -12,7 +13,25 @@ export function validateSettings(input) {
   const amazonPurchase=validatePurchaseSettings(amazon.purchase);
   if(!['pix','credit_card'].includes(amazonPurchase.paymentMethod))throw new Error('A compra automática da Amazon aceita Pix ou cartão de crédito salvo.');
   if(!ml||Object.keys(ml).some(k=>!['requireReputation','minReputation','requireLeader','minLeader','matchMode','purchase'].includes(k))||typeof ml.requireReputation!=='boolean'||typeof ml.requireLeader!=='boolean'||!reputationLevels.includes(ml.minReputation)||!reputationMedals.includes(ml.minLeader)||!['all','any'].includes(ml.matchMode))throw new Error('Selecione critérios de reputação válidos.');
-  return {amazon:{onlyAmazon:amazon.onlyAmazon,purchase:amazonPurchase},ml:{requireReputation:ml.requireReputation,minReputation:ml.minReputation,requireLeader:ml.requireLeader,minLeader:ml.minLeader,matchMode:ml.matchMode,purchase:validatePurchaseSettings(ml.purchase)}};
+  const validated={amazon:{onlyAmazon:amazon.onlyAmazon,purchase:amazonPurchase},ml:{requireReputation:ml.requireReputation,minReputation:ml.minReputation,requireLeader:ml.requireLeader,minLeader:ml.minLeader,matchMode:ml.matchMode,purchase:validatePurchaseSettings(ml.purchase)}};
+  if(input.monitoring!==undefined){
+    if(!input.monitoring||typeof input.monitoring!=='object'||Array.isArray(input.monitoring))throw new Error('Configuração de monitoramento inválida.');
+    const interval=Number(input.monitoring.intervalSeconds??30);
+    if(!Number.isInteger(interval)||interval<15||interval>120)throw new Error('O intervalo de monitoramento deve ficar entre 15 e 120 segundos.');
+    validated.monitoring={intervalSeconds:interval};
+  }
+  if(input.notifications!==undefined){
+    if(!input.notifications||typeof input.notifications!=='object'||Array.isArray(input.notifications))throw new Error('Configuração de notificações inválida.');
+    const rawLevels=input.notifications.levels??{};
+    if(typeof rawLevels!=='object'||Array.isArray(rawLevels))throw new Error('Níveis de notificação inválidos.');
+    const levels={};
+    for(const [k,v] of Object.entries(rawLevels)){
+      if(!notificationLevels.includes(v))throw new Error(`Nível de notificação inválido para ${k}.`);
+      levels[k]=v;
+    }
+    validated.notifications={levels};
+  }
+  return validated;
 }
 export function reputationMatches(level,medal,minimum) {
   if(reputationMedals.includes(minimum))return reputationMedals.includes(medal)&&reputationMedals.indexOf(medal)>=reputationMedals.indexOf(minimum);

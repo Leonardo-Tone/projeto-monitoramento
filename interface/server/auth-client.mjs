@@ -366,4 +366,82 @@ export class AuthClient {
       method: 'DELETE',
     });
   }
+
+  async sendPcHeartbeat({ pcId, name, appVersion, profilesStatus }) {
+    if (!this.authenticated) return null;
+    return this.request('/api/pcs/heartbeat', {
+      method: 'POST',
+      body: { pcId, name, appVersion, profilesStatus },
+    });
+  }
+
+  async listPcs() {
+    if (!this.authenticated) return null;
+    return this.request('/api/pcs');
+  }
+
+  async createPairingToken(pcId) {
+    if (!this.authenticated) throw new Error('Faça login com sua conta Google para gerar o QR Code.');
+    return this.request('/api/devices/pairing-token', {
+      method: 'POST',
+      body: { pcId },
+    });
+  }
+
+  async listPairedDevices() {
+    if (!this.authenticated) return { devices: [] };
+    return this.request('/api/devices');
+  }
+
+  async revokePairedDevice(deviceId) {
+    if (!this.authenticated) throw new Error('Faça login para desconectar dispositivos.');
+    return this.request(`/api/devices/${encodeURIComponent(deviceId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async getMonitoringState() {
+    if (!this.authenticated) return null;
+    return this.request('/api/monitoring/state');
+  }
+
+  async setMonitoringControl({ action, running, intervalSeconds, pcId } = {}) {
+    if (!this.authenticated) return null;
+    return this.request('/api/monitoring/control', {
+      method: 'POST',
+      body: { action, running, intervalSeconds, pcId },
+    });
+  }
+
+  async sendRuntimeDeltas({ pcId, deltas }) {
+    if (!this.authenticated || !Array.isArray(deltas) || !deltas.length) return null;
+    return this.request('/api/runtime/deltas', {
+      method: 'PATCH',
+      body: { pcId, deltas },
+    });
+  }
+
+  async claimPurchase({ productId, pcId, leaseSeconds = 180, cooldownSeconds = 300, details = {} }) {
+    if (!this.authenticated) return { granted: true, offline: true };
+    return this.request('/api/purchases/claim', {
+      method: 'POST',
+      body: { productId, pcId, leaseSeconds, cooldownSeconds, details },
+    });
+  }
+
+  async completePurchaseClaim(claimId, { pcId, status, details = {}, title, message }) {
+    if (!this.authenticated || !claimId) return null;
+    return this.request(`/api/purchases/claim/${encodeURIComponent(claimId)}/complete`, {
+      method: 'POST',
+      body: { pcId, status, details, title, message },
+    });
+  }
+
+  async emitNotification({ productId = null, eventType, dedupeKey, title = '', body = '', payload = {}, level = null, extra = {} }) {
+    if (!this.authenticated) return null;
+    return this.request('/api/notifications/emit', {
+      method: 'POST',
+      body: { productId, eventType, dedupeKey, title, body, payload, level, extra },
+    });
+  }
 }

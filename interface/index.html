@@ -239,6 +239,7 @@
     <div class="settings-tabs settings-platforms" role="tablist" aria-label="Plataformas">
       <button type="button" id="settings-tab-amazon" role="tab" aria-selected="true" aria-controls="settings-amazon" class="settings-tab active">Amazon</button>
       <button type="button" id="settings-tab-ml" role="tab" aria-selected="false" aria-controls="settings-ml" class="settings-tab" tabindex="-1">Mercado Livre</button>
+      <button type="button" id="settings-tab-devices" role="tab" aria-selected="false" aria-controls="settings-devices" class="settings-tab" tabindex="-1">Conectar dispositivos</button>
     </div>
     <div class="dialog-body">
       <section id="settings-amazon" role="tabpanel" aria-labelledby="settings-tab-amazon">
@@ -284,6 +285,40 @@
           <div class="availability-rule"><label class="field">Forma de pagamento<select id="purchase-payment-method"><option value="pix">Pix · pagamento manual</option><option value="credit_card">Cartão de crédito salvo · à vista</option><option value="pix_with_discount">Pix com desconto, senão cartão</option></select></label><label class="field" id="purchase-card-field" hidden>Final do cartão salvo no perfil Compra<input id="purchase-card-last-four" type="text" inputmode="numeric" maxlength="4" pattern="[0-9]{4}" autocomplete="off" placeholder="4 dígitos"><small>O cartão salvo é cobrado à vista no checkout. Se o Mercado Livre pedir o código de segurança, preencha na janela da loja.</small></label></div>
           <div class="availability-rule purchase-settings"><h3>Frete</h3><label class="rule-checkbox"><input id="purchase-free-shipping" type="checkbox">Exigir frete grátis no carrinho e confirmar novamente no checkout</label><label class="field">Teto de frete por pedido (R$)<input id="purchase-max-shipping" type="text" inputmode="decimal" maxlength="15" placeholder="Sem teto"><small>Zero exige frete total zero. Em branco, não há teto adicional.</small></label><label class="rule-checkbox"><input id="purchase-include-shipping" type="checkbox">Incluir o frete no preço limite por unidade</label><p>Frete compartilhado é rateado proporcionalmente ao subtotal dos produtos. Quantidades menores podem alterar o preço e o frete, que serão conferidos novamente.</p></div>
         </section>
+      </section>
+      <section id="settings-devices" role="tabpanel" aria-labelledby="settings-tab-devices" hidden>
+        <div class="settings-section">
+          <div class="availability-rule devices-interval-box">
+            <h3>Intervalo de monitoramento e Multi-PC</h3>
+            <p>Defina o intervalo entre consultas (15 s a 2 min). Com mais de um computador ligado na mesma conta, o Vigia defasa os ciclos automaticamente para ampliar a amostragem.</p>
+            <div class="devices-interval-row">
+              <label class="field">Intervalo (segundos)
+                <input id="monitoring-interval-input" type="number" min="15" max="120" step="1" value="30">
+              </label>
+              <button type="button" id="save-interval-btn" class="button secondary">Aplicar intervalo</button>
+            </div>
+            <small id="monitoring-effective-note" class="devices-meta"></small>
+          </div>
+          <div class="availability-rule devices-qr-section">
+            <h3>Parear aplicativo Android</h3>
+            <p>No app Vigia Android, entre com a <strong>mesma conta Google</strong> deste computador e toque em <strong>Ler QR Code</strong>.</p>
+            <div class="devices-actions">
+              <button type="button" id="generate-qr-btn" class="button primary">Gerar QR Code</button>
+              <button type="button" id="refresh-devices-btn" class="button secondary">Atualizar lista</button>
+            </div>
+            <div id="qr-box" class="qr-box" hidden>
+              <svg id="qr-svg" class="qr-svg" viewBox="0 0 29 29" role="img" aria-label="QR Code para conectar celular Android"></svg>
+              <p id="qr-expiry" class="devices-meta"></p>
+            </div>
+            <p id="devices-error" class="form-error" role="alert"></p>
+          </div>
+          <div class="availability-rule">
+            <h3>Dispositivos Android conectados</h3>
+            <div id="paired-devices-list" class="paired-devices-list">
+              <p class="devices-meta">Nenhum celular conectado ainda.</p>
+            </div>
+          </div>
+        </div>
       </section>
     </div>
     <div class="dialog-footer">

@@ -325,7 +325,152 @@ function selectSettingsTab(selected){
     tab.tabIndex=active?0:-1;
   }
   $('settings-dialog').querySelector('.dialog-body').scrollTop=0;
+  if(selected.id==='settings-tab-devices')void loadPairedDevices();
 }
+
+let qrCountdownTimer=null;
+function clearQrCountdown(){
+  if(qrCountdownTimer){clearInterval(qrCountdownTimer);qrCountdownTimer=null;}
+}
+function renderQrMatrix(matrix){
+  const svg=$('qr-svg');
+  if(!svg||!matrix?.modules)return;
+  const quiet=4;
+  const n=matrix.size;
+  const total=n+quiet*2;
+  svg.setAttribute('viewBox',`0 0 ${total} ${total}`);
+  while(svg.firstChild)svg.removeChild(svg.firstChild);
+  const ns='http://www.w3.org/2000/svg';
+  const bg=document.createElementNS(ns,'rect');
+  bg.setAttribute('width',String(total));
+  bg.setAttribute('height',String(total));
+  bg.setAttribute('fill','#ffffff');
+  svg.appendChild(bg);
+  let pathData='';
+  for(let r=0;r<n;r++){
+    for(let c=0;c<n;c++){
+      if(matrix.modules[r][c])pathData+=`M${c+quiet},${r+quiet}h1v1h-1z`;
+    }
+  }
+  const path=document.createElementNS(ns,'path');
+  path.setAttribute('d',pathData);
+  path.setAttribute('fill','#111111');
+  svg.appendChild(path);
+}
+function renderPairedDevicesList(devices){
+  const box=$('paired-devices-list');
+  if(!box)return;
+  box.textContent='';
+  if(!Array.isArray(devices)||!devices.length){
+    const empty=document.createElement('p');
+    empty.className='devices-meta';
+    empty.textContent='Nenhum celular conectado ainda.';
+    box.appendChild(empty);
+    return;
+  }
+  for(const dev of devices){
+    const row=document.createElement('div');
+    row.className='paired-device-item';
+    const info=document.createElement('div');
+    info.className='paired-device-info';
+    const name=document.createElement('strong');
+    name.textContent=dev.deviceName||'Dispositivo Android';
+    const meta=document.createElement('small');
+    const seen=dev.lastSeenAt?new Date(dev.lastSeenAt).toLocaleString('pt-BR'):'agora';
+    meta.textContent=`${dev.platform||'android'} · ${dev.hasFcmToken?'Push ativo':'Sem push'} · último acesso: ${seen}`;
+    info.append(name,meta);
+    const btn=document.createElement('button');
+    btn.type='button';
+    btn.className='button secondary';
+    btn.textContent='Desconectar';
+    btn.addEventListener('click',async()=>{
+      btn.disabled=true;
+      $('devices-error').textContent='';
+      try {
+        const res=await api(`/api/devices/${encodeURIComponent(dev.deviceId)}`,{method:'DELETE',body:{}});
+        renderPairedDevicesList(res.devices??[]);
+      }catch(err){
+        $('devices-error').textContent=err.message;
+        btn.disabled=false;
+      }
+    });
+    row.append(info,btn);
+    box.appendChild(row);
+  }
+}
+function renderMonitoringScheduleSummary(schedule,pcs){
+  const note=$('monitoring-effective-note');
+  const input=$('monitoring-interval-input');
+  if(!note||!input)return;
+  const intervalSec=schedule?.intervalSeconds??30;
+  input.value=String(intervalSec);
+  const onlineCount=schedule?.activePcCount??(Array.isArray(pcs)?pcs.filter(p=>p.online).length:0);
+  if(onlineCount>1&&schedule?.effectiveIntervalMs){
+    const effSec=Math.max(1,Math.round(schedule.effectiveIntervalMs/1000));
+    note.textContent=`${onlineCount} PCs online · amostragem efetiva estimada: a cada ~${effSec} s (intervalo individual de ${intervalSec} s).`;
+  } else {
+    note.textContent=`${Math.max(1,onlineCount)} PC online · intervalo individual de ${intervalSec} s.`;
+  }
+}
+async function loadPairedDevices(){
+  const errEl=$('devices-error');
+  if(errEl)errEl.textContent='';
+  try {
+    const res=await fetch('/api/devices',{cache:'no-store'});
+    const data=await res.json().catch(()=>({}));
+    if(!res.ok)throw new Error(data.error||'Não foi possível carregar dispositivos.');
+    renderPairedDevicesList(data.devices??[]);
+    renderMonitoringScheduleSummary(data.schedule,data.pcs);
+  }catch(err){
+    if(errEl)errEl.textContent=err.message;
+  }
+}
+$('refresh-devices-btn')?.addEventListener('click',()=>{void loadPairedDevices();});
+$('save-interval-btn')?.addEventListener('click',async()=>{
+  const errEl=$('devices-error');
+  errEl.textContent='';
+  const val=Number($('monitoring-interval-input').value);
+  if(!Number.isInteger(val)||val<15||val>120){
+    errEl.textContent='Informe um intervalo inteiro entre 15 e 120 segundos.';
+    return;
+  }
+  try {
+    const res=await api('/api/monitoring/interval',{method:'POST',body:{intervalSeconds:val}});
+    renderMonitoringScheduleSummary(res.schedule,null);
+    announce(`Intervalo de monitoramento atualizado para ${val} segundos.`);
+  }catch(err){
+    errEl.textContent=err.message;
+  }
+});
+$('generate-qr-btn')?.addEventListener('click',async()=>{
+  const errEl=$('devices-error');
+  errEl.textContent='';
+  clearQrCountdown();
+  try {
+    const res=await api('/api/devices/pairing-token',{method:'POST',body:{}});
+    renderQrMatrix(res.qrMatrix);
+    $('qr-box').hidden=false;
+    const expiresMs=Date.parse(res.expiresAt);
+    const tick=()=>{
+      const leftSec=Math.max(0,Math.ceil((expiresMs-Date.now())/1000));
+      if(leftSec<=0){
+        $('qr-expiry').textContent='QR Code expirado. Gere um novo código.';
+        clearQrCountdown();
+      } else {
+        $('qr-expiry').textContent=`Válido por ${leftSec} s · uso único.`;
+      }
+    };
+    tick();
+    qrCountdownTimer=setInterval(tick,1000);
+  }catch(err){
+    errEl.textContent=err.message;
+  }
+});
+$('settings-dialog')?.addEventListener('close',()=>{
+  clearQrCountdown();
+  const qrBox=$('qr-box');
+  if(qrBox)qrBox.hidden=true;
+});
 document.querySelectorAll('.settings-tabs').forEach(tablist=>{
   const tabs=[...tablist.children];
   tabs.forEach(tab=>tab.addEventListener('click',()=>selectSettingsTab(tab)));
