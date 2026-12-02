@@ -1,0 +1,451 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createVpsServer, isValidLocalCallback } from '../server.mjs';
+import { resolveNotificationLevel } from '../fcm.mjs';
+
+async function startTestVps(options = {}) {
+  const app = createVpsServer({
+    dbPath: ':memory:',
+    publicBaseUrl: 'https://vigia-test.ts.net',
+    googleClientId: 'test-client-id',
+    googleClientSecret: 'test-client-secret',
+    adminEmails: ['admin@gmail.com'],
+    rateLimit: { enabled: false },
+    ...options,
+  });
+  await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${app.server.address().port}`;
+  return { app, baseUrl };
+}
+
+async function loginAs(baseUrl, { callback = 'http://127.0.0.1:4318/api/auth/callback', deviceLabel = 'PC-1', deviceType = 'desktop' } = {}) {
+  const s = await fetch(`${baseUrl}/auth/google/start?callback=${encodeURIComponent(callback)}`, { redirect: 'manual' });
+  assert.equal(s.status, 302);
+  const state = new URL(s.headers.get('location')).searchParams.get('state');
+  const cb = await fetch(`${baseUrl}/auth/google/callback?code=ok&state=${encodeURIComponent(state)}`, { redirect: 'manual' });
+  assert.equal(cb.status, 302);
+  const location = cb.headers.get('location');
+  const authCode = new URL(location).searchParams.get('code');
+  const ex = await fetch(`${baseUrl}/api/auth/exchange`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ code: authCode, deviceLabel, deviceType }),
+  });
+  assert.equal(ex.status, 200);
+  return ex.json();
+}
+
+test('isValidLocalCallback accepts vigia://auth/callback deep link and rejects invalid schemes', () => {
+  assert.equal(isValidLocalCallback('vigia://auth/callback'), true);
+  assert.equal(isValidLocalCallback('vigia://auth/callback?local_state=xyz'), true);
+  assert.equal(isValidLocalCallback('vigia://other/callback'), false);
+  assert.equal(isValidLocalCallback('vigia://auth/other'), false);
+  assert.equal(isValidLocalCallback('vigia://user:pass@auth/callback'), false);
+  assert.equal(isValidLocalCallback('vigia://auth/callback#frag'), false);
+  assert.equal(isValidLocalCallback('javascript:alert(1)'), false);
+});
+
+test('Android QR pairing flow: guard before pairing, user mismatch rejection, reuse rejection, and revocation', async () => {
+  let profile = { googleSub: 'sub-1', email: 'admin@gmail.com', name: 'Admin', picture: '' };
+  const { app, baseUrl } = await startTestVps({ oauthExchange: async () => profile });
+
+  try {
+    const pcSession = await loginAs(baseUrl, { deviceLabel: 'PC-Casa', deviceType: 'desktop' });
+    const pcHeaders = { Authorization: `Bearer ${pcSession.sessionToken}`, 'Content-Type': 'application/json' };
+
+    // Adiciona outro usuário autorizado para testar mismatch
+    await fetch(`${baseUrl}/api/admin/allowlist`, {
+      method: 'POST',
+      headers: pcHeaders,
+      body: JSON.stringify({ email: 'amigo@gmail.com', role: 'user' }),
+    });
+
+    // Android loga com deep link vigia://auth/callback
+    const androidSession = await loginAs(baseUrl, {
+      callback: 'vigia://auth/callback',
+      deviceLabel: 'Pixel 9',
+      deviceType: 'android',
+    });
+    assert.equal(androidSession.deviceType, 'android');
+    assert.equal(androidSession.paired, false);
+    const androidHeaders = { Authorization: `Bearer ${androidSession.sessionToken}`, 'Content-Type': 'application/json' };
+
+    // Antes de parear, Android é bloqueado em rotas de dados/controle
+    const blockedRes = await fetch(`${baseUrl}/api/user/data`, { headers: androidHeaders });
+    assert.equal(blockedRes.status, 403);
+    assert.equal((await blockedRes.json()).code, 'PAIRING_REQUIRED');
+
+    // PC gera token QR
+    const qrRes = await fetch(`${baseUrl}/api/devices/pairing-token`, {
+      method: 'POST',
+      headers: pcHeaders,
+      body: JSON.stringify({ pcId: 'pc-casa-1' }),
+    });
+    assert.equal(qrRes.status, 200);
+    const qrData = await qrRes.json();
+    const parsedQr = JSON.parse(qrData.qrPayload);
+    assert.equal(parsedQr.vpsUrl, 'https://vigia-test.ts.net');
+    assert.equal(parsedQr.token, qrData.token);
+
+    // Outro usuário tenta usar o QR do admin -> 403 USER_MISMATCH
+    profile = { googleSub: 'sub-2', email: 'amigo@gmail.com', name: 'Amigo', picture: '' };
+    const otherAndroid = await loginAs(baseUrl, { callback: 'vigia://auth/callback', deviceType: 'android' });
+    const mismatchRes = await fetch(`${baseUrl}/api/devices/pair`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${otherAndroid.sessionToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token: qrData.token, deviceName: 'Celular Amigo' }),
+    });
+    assert.equal(mismatchRes.status, 403);
+    assert.equal((await mismatchRes.json()).code, 'USER_MISMATCH');
+
+    // Admin pareia no Android com sucesso
+    const pairRes = await fetch(`${baseUrl}/api/devices/pair`, {
+      method: 'POST',
+      headers: androidHeaders,
+      body: JSON.stringify({ token: qrData.token, deviceName: 'Pixel 9', fcmToken: 'fcm-tok-1' }),
+    });
+    assert.equal(pairRes.status, 200);
+    const paired = await pairRes.json();
+    assert.equal(paired.paired, true);
+    assert.ok(paired.device.deviceId);
+
+    // Reuso do mesmo token QR falha
+    const reuseRes = await fetch(`${baseUrl}/api/devices/pair`, {
+      method: 'POST',
+      headers: androidHeaders,
+      body: JSON.stringify({ token: qrData.token }),
+    });
+    assert.equal(reuseRes.status, 400);
+    assert.equal((await reuseRes.json()).code, 'TOKEN_USED');
+
+    // Agora Android acessa /api/user/data normalmente
+    const dataRes = await fetch(`${baseUrl}/api/user/data`, { headers: androidHeaders });
+    assert.equal(dataRes.status, 200);
+
+    // PC lista dispositivos pareados e revoga o celular
+    const listRes = await fetch(`${baseUrl}/api/devices`, { headers: pcHeaders });
+    const listData = await listRes.json();
+    assert.equal(listData.devices.length, 1);
+    assert.equal(listData.devices[0].deviceName, 'Pixel 9');
+    assert.equal(listData.devices[0].hasFcmToken, true);
+
+    const revokeRes = await fetch(`${baseUrl}/api/devices/${paired.device.deviceId}`, {
+      method: 'DELETE',
+      headers: pcHeaders,
+    });
+    assert.equal(revokeRes.status, 200);
+
+    // Sessão do celular revogado é invalidada imediatamente (401)
+    const afterRevoke = await fetch(`${baseUrl}/api/user/data`, { headers: androidHeaders });
+    assert.equal(afterRevoke.status, 401);
+  } finally {
+    await app.close();
+  }
+});
+
+test('Multi-PC monitoring control, interval bounds (15-120s), stagger offsets, optimistic concurrency, and SSE events', async () => {
+  const { app, baseUrl } = await startTestVps({
+    oauthExchange: async () => ({ googleSub: 'sub-multi', email: 'admin@gmail.com', name: 'Admin', picture: '' }),
+  });
+
+  try {
+    const pc1 = await loginAs(baseUrl, { deviceLabel: 'PC-1', deviceType: 'desktop' });
+    const pcHeaders = { Authorization: `Bearer ${pc1.sessionToken}`, 'Content-Type': 'application/json' };
+
+    // Conecta 3 PCs via heartbeat (com status somente-leitura de perfis)
+    for (const [id, name] of [['pc-a', 'Desktop Sala'], ['pc-b', 'Notebook'], ['pc-c', 'Mini PC']]) {
+      const hb = await fetch(`${baseUrl}/api/pcs/heartbeat`, {
+        method: 'POST',
+        headers: pcHeaders,
+        body: JSON.stringify({
+          pcId: id,
+          name,
+          appVersion: '0.12.0',
+          profilesStatus: { amazonMonitor: 'ok', amazonPurchase: 'ok', mlMonitor: 'expired' },
+        }),
+      });
+      assert.equal(hb.status, 200);
+    }
+
+    // Valida limites do intervalo (<15 e >120 rejeitados)
+    const tooFast = await fetch(`${baseUrl}/api/monitoring/control`, {
+      method: 'POST',
+      headers: pcHeaders,
+      body: JSON.stringify({ action: 'start', intervalSeconds: 10 }),
+    });
+    assert.equal(tooFast.status, 400);
+
+    const tooSlow = await fetch(`${baseUrl}/api/monitoring/control`, {
+      method: 'POST',
+      headers: pcHeaders,
+      body: JSON.stringify({ action: 'start', intervalSeconds: 180 }),
+    });
+    assert.equal(tooSlow.status, 400);
+
+    // Abre stream SSE para verificar eventos em tempo real
+    const sseController = new AbortController();
+    const sseRes = await fetch(`${baseUrl}/api/events/stream?pcId=pc-a`, {
+      headers: { Authorization: `Bearer ${pc1.sessionToken}` },
+      signal: sseController.signal,
+    });
+    assert.equal(sseRes.status, 200);
+    const reader = sseRes.body.getReader();
+    const decoder = new TextDecoder();
+    let sseBuffer = '';
+
+    const readUntil = async (needle) => {
+      const deadline = Date.now() + 3000;
+      while (!sseBuffer.includes(needle) && Date.now() < deadline) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        sseBuffer += decoder.decode(value, { stream: true });
+      }
+      assert.ok(sseBuffer.includes(needle), `Esperava encontrar "${needle}" no stream SSE`);
+    };
+
+    await readUntil('event: connected');
+
+    // Inicia monitoramento com 30s -> 3 PCs recebem offsets 0ms, 10000ms, 20000ms (efetivo 10s)
+    const startMon = await fetch(`${baseUrl}/api/monitoring/control`, {
+      method: 'POST',
+      headers: pcHeaders,
+      body: JSON.stringify({ action: 'start', intervalSeconds: 30 }),
+    });
+    assert.equal(startMon.status, 200);
+    const schedule = await startMon.json();
+    assert.equal(schedule.running, true);
+    assert.equal(schedule.intervalSeconds, 30);
+    assert.equal(schedule.activePcCount, 3);
+    assert.equal(schedule.effectiveIntervalMs, 10_000);
+    assert.deepEqual(schedule.slots.map(s => s.offsetMs), [0, 10_000, 20_000]);
+
+    await readUntil('event: monitoring_schedule');
+
+    // Concorrência otimista em PUT /api/user/data
+    const put1 = await fetch(`${baseUrl}/api/user/data`, {
+      method: 'PUT',
+      headers: pcHeaders,
+      body: JSON.stringify({ products: [{ id: 'p1', name: 'SSD 1TB' }], settings: {}, baseVersion: 0 }),
+    });
+    assert.equal(put1.status, 200);
+    assert.equal((await put1.json()).version, 1);
+    await readUntil('event: config_updated');
+
+    const stalePut = await fetch(`${baseUrl}/api/user/data`, {
+      method: 'PUT',
+      headers: pcHeaders,
+      body: JSON.stringify({ products: [], settings: {}, baseVersion: 0 }),
+    });
+    assert.equal(stalePut.status, 409);
+    assert.equal((await stalePut.json()).code, 'VERSION_CONFLICT');
+
+    // Delta de telemetria
+    const deltaRes = await fetch(`${baseUrl}/api/runtime/deltas`, {
+      method: 'PATCH',
+      headers: pcHeaders,
+      body: JSON.stringify({
+        pcId: 'pc-a',
+        deltas: [{ productId: 'p1', price: 299.9, available: true, eligible: true, seller: 'Amazon' }],
+      }),
+    });
+    assert.equal(deltaRes.status, 200);
+    await readUntil('event: runtime_updated');
+
+    // Runtime state consolidado
+    const runtimeRes = await fetch(`${baseUrl}/api/runtime/state`, { headers: pcHeaders });
+    const runtime = await runtimeRes.json();
+    assert.equal(runtime.runtime.length, 1);
+    assert.equal(runtime.runtime[0].price, 299.9);
+    assert.equal(runtime.pcs.length, 3);
+
+    sseController.abort();
+  } finally {
+    await app.close();
+  }
+});
+
+test('Atomic multi-PC purchase claim prevents duplicate purchase and dispatches FCM push with resolved level & deduplication', async () => {
+  const sentPushes = [];
+  const mockFcm = {
+    enabled: true,
+    async sendToTokens(tokens, data) {
+      sentPushes.push({ tokens, data });
+      return { skipped: false, sent: tokens.length, failed: 0, invalidTokens: tokens.filter(t => t === 'stale-token') };
+    },
+  };
+
+  const { app, baseUrl } = await startTestVps({
+    oauthExchange: async () => ({ googleSub: 'sub-buy', email: 'admin@gmail.com', name: 'Admin', picture: '' }),
+    fcmClient: mockFcm,
+  });
+
+  try {
+    const pc = await loginAs(baseUrl, { deviceLabel: 'PC-1', deviceType: 'desktop' });
+    const pcHeaders = { Authorization: `Bearer ${pc.sessionToken}`, 'Content-Type': 'application/json' };
+
+    // Salva produto com override de notificação e configuração global
+    await fetch(`${baseUrl}/api/user/data`, {
+      method: 'PUT',
+      headers: pcHeaders,
+      body: JSON.stringify({
+        products: [
+          { id: 'prod-1', name: 'Placa de Vídeo', url: 'https://www.amazon.com.br/dp/B000000001', notificationLevel: 'strong' },
+          { id: 'prod-2', name: 'Mouse', url: 'https://www.amazon.com.br/dp/B000000002', notificationLevel: 'inherit' },
+        ],
+        settings: { notifications: { levels: { DISPONIBILIDADE_CONFIRMADA: 'persistent', PIX_GERADO: 'extreme' } } },
+      }),
+    });
+
+    // Pareia 2 celulares (1 com token inválido para testar limpeza automática)
+    for (const [name, fcmToken] of [['Phone 1', 'valid-token'], ['Phone 2', 'stale-token']]) {
+      const qr = await (await fetch(`${baseUrl}/api/devices/pairing-token`, {
+        method: 'POST', headers: pcHeaders, body: JSON.stringify({ pcId: 'pc-1' }),
+      })).json();
+      const mob = await loginAs(baseUrl, { callback: 'vigia://auth/callback', deviceType: 'android' });
+      await fetch(`${baseUrl}/api/devices/pair`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${mob.sessionToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: qr.token, deviceName: name, fcmToken }),
+      });
+    }
+
+    // PC-1 e PC-2 disputam claim do mesmo produto
+    const claim1Res = await fetch(`${baseUrl}/api/purchases/claim`, {
+      method: 'POST',
+      headers: pcHeaders,
+      body: JSON.stringify({ productId: 'prod-1', pcId: 'pc-1' }),
+    });
+    assert.equal(claim1Res.status, 200);
+    const claim1 = await claim1Res.json();
+    assert.equal(claim1.granted, true);
+
+    const claim2Res = await fetch(`${baseUrl}/api/purchases/claim`, {
+      method: 'POST',
+      headers: pcHeaders,
+      body: JSON.stringify({ productId: 'prod-1', pcId: 'pc-2' }),
+    });
+    assert.equal(claim2Res.status, 409);
+    const claim2 = await claim2Res.json();
+    assert.equal(claim2.granted, false);
+    assert.equal(claim2.reason, 'in_progress');
+    assert.equal(claim2.ownerPcId, 'pc-1');
+
+    // PC-1 finaliza com PIX gerado -> dispara push FCM e coloca em cooldown
+    const completeRes = await fetch(`${baseUrl}/api/purchases/claim/${claim1.claimId}/complete`, {
+      method: 'POST',
+      headers: pcHeaders,
+      body: JSON.stringify({
+        pcId: 'pc-1',
+        status: 'pix_pending',
+        details: { pixCode: '000201PIXTESTE', total: 1999.9 },
+      }),
+    });
+    assert.equal(completeRes.status, 200);
+    assert.equal(sentPushes.length, 1);
+    assert.equal(sentPushes[0].data.eventType, 'PIX_GERADO');
+    // Override do produto ('strong') prevalece sobre global ('extreme')
+    assert.equal(sentPushes[0].data.level, 'strong');
+    assert.equal(sentPushes[0].data.pixCode, '000201PIXTESTE');
+
+    // Token inválido 'stale-token' foi limpo automaticamente após o primeiro envio
+    assert.deepEqual(app.db.listActiveFcmTokens(pc.user.id), ['valid-token']);
+
+    // PC-2 tenta comprar novamente durante cooldown -> 409 cooldown
+    const claimCooldown = await fetch(`${baseUrl}/api/purchases/claim`, {
+      method: 'POST',
+      headers: pcHeaders,
+      body: JSON.stringify({ productId: 'prod-1', pcId: 'pc-2' }),
+    });
+    assert.equal(claimCooldown.status, 409);
+    assert.equal((await claimCooldown.json()).reason, 'cooldown');
+
+    // Emissão de alerta com deduplicação (PC-1 e PC-2 reportam o mesmo evento -> só 1 push!)
+    const emit1 = await fetch(`${baseUrl}/api/notifications/emit`, {
+      method: 'POST',
+      headers: pcHeaders,
+      body: JSON.stringify({
+        productId: 'prod-2',
+        eventType: 'DISPONIBILIDADE_CONFIRMADA',
+        dedupeKey: 'avail:prod-2:120',
+        title: 'Mouse disponível',
+      }),
+    });
+    assert.equal((await emit1.json()).deduplicated, false);
+    assert.equal(sentPushes.length, 2);
+    assert.equal(sentPushes[1].data.level, 'persistent');
+
+    const emit2 = await fetch(`${baseUrl}/api/notifications/emit`, {
+      method: 'POST',
+      headers: pcHeaders,
+      body: JSON.stringify({
+        productId: 'prod-2',
+        eventType: 'DISPONIBILIDADE_CONFIRMADA',
+        dedupeKey: 'avail:prod-2:120',
+        title: 'Mouse disponível',
+      }),
+    });
+    assert.equal((await emit2.json()).deduplicated, true);
+    assert.equal(sentPushes.length, 2);
+  } finally {
+    await app.close();
+  }
+});
+
+test('resolveNotificationLevel respects explicit > product override > global setting > default', () => {
+  assert.equal(resolveNotificationLevel({ eventType: 'ALVO_ATINGIDO' }), 'extreme');
+  assert.equal(resolveNotificationLevel({
+    eventType: 'ALVO_ATINGIDO',
+    settings: { notifications: { levels: { ALVO_ATINGIDO: 'normal' } } },
+  }), 'normal');
+  assert.equal(resolveNotificationLevel({
+    eventType: 'ALVO_ATINGIDO',
+    settings: { notifications: { levels: { ALVO_ATINGIDO: 'normal' } } },
+    product: { notificationLevel: 'strong' },
+  }), 'strong');
+  assert.equal(resolveNotificationLevel({
+    eventType: 'ALVO_ATINGIDO',
+    product: { notificationLevel: 'strong' },
+    explicitLevel: 'persistent',
+  }), 'persistent');
+});
+
+test('serves Android APK update manifest (latest-android.json) and .apk binary', async () => {
+  const relDir = await mkdtemp(join(tmpdir(), 'vigia-vps-apk-'));
+  const apkName = 'vigia-android-0.1.0.apk';
+  const apkBytes = Buffer.from('PK-TEST-APK-PAYLOAD');
+  await writeFile(join(relDir, apkName), apkBytes);
+  await writeFile(join(relDir, 'latest-android.json'), JSON.stringify({
+    version: '0.1.0',
+    filename: apkName,
+    sha256: 'abc123',
+    notes: 'Primeira versão Android',
+  }));
+
+  const { app, baseUrl } = await startTestVps({
+    releasesDir: relDir,
+    oauthExchange: async () => ({ googleSub: 'sub-apk', email: 'admin@gmail.com', name: 'Admin', picture: '' }),
+  });
+
+  try {
+    const mob = await loginAs(baseUrl, { callback: 'vigia://auth/callback', deviceType: 'android' });
+    const headers = { Authorization: `Bearer ${mob.sessionToken}` };
+
+    const latestRes = await fetch(`${baseUrl}/api/updates/latest?platform=android`, { headers });
+    assert.equal(latestRes.status, 200);
+    const manifest = await latestRes.json();
+    assert.equal(manifest.available, true);
+    assert.equal(manifest.platform, 'android');
+    assert.equal(manifest.filename, apkName);
+
+    const dlRes = await fetch(`${baseUrl}/api/updates/download/${apkName}`, { headers });
+    assert.equal(dlRes.status, 200);
+    assert.equal(dlRes.headers.get('content-type'), 'application/vnd.android.package-archive');
+    assert.deepEqual(Buffer.from(await dlRes.arrayBuffer()), apkBytes);
+  } finally {
+    await app.close();
+    await rm(relDir, { recursive: true, force: true });
+  }
+});

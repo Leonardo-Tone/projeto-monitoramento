@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { loadEnvFile } from './env.mjs';
 import { openDatabase, normalizeEmail } from './db.mjs';
 import { generatePkce, buildGoogleAuthUrl, exchangeGoogleCode } from './oauth.mjs';
+import { createFcmClient, loadFcmServiceAccount, resolveNotificationLevel } from './fcm.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -46,10 +47,14 @@ function renderHtmlPage({ title, heading, message, status = 'info' }) {
 export function isValidLocalCallback(rawUrl) {
   try {
     const parsed = new URL(rawUrl);
+    if (parsed.username || parsed.password || parsed.hash) return false;
+    // Deep link oficial do app Android Vigia
+    if (parsed.protocol === 'vigia:' && parsed.hostname === 'auth' && parsed.pathname === '/callback' && !parsed.port) {
+      return true;
+    }
     if (parsed.protocol !== 'http:' || parsed.hostname !== '127.0.0.1' || parsed.pathname !== '/api/auth/callback') {
       return false;
     }
-    if (parsed.username || parsed.password || parsed.hash) return false;
     if (!parsed.port || !/^\d+$/.test(parsed.port)) return false;
     const port = Number(parsed.port);
     return Number.isInteger(port) && port >= 1024 && port <= 65535;
@@ -111,12 +116,74 @@ export function createVpsServer({
   adminEmails = (process.env.ADMIN_EMAILS ?? '').split(',').map(s => s.trim()).filter(Boolean),
   sessionTtlDays = Number(process.env.SESSION_TTL_DAYS ?? 30) || 30,
   oauthExchange = exchangeGoogleCode,
+  fcmClient = null,
+  fcmServiceAccountPath = process.env.FCM_SERVICE_ACCOUNT_PATH ? resolve(__dirname, process.env.FCM_SERVICE_ACCOUNT_PATH) : '',
+  sseKeepaliveMs = 25_000,
   rateLimit = {},
 } = {}) {
   const normalizedBaseUrl = publicBaseUrl.replace(/\/+$/, '');
   const redirectUri = `${normalizedBaseUrl}/auth/google/callback`;
   const db = openDatabase(dbPath);
   db.seedAdmins(adminEmails);
+
+  let resolvedFcmClient = fcmClient;
+  if (!resolvedFcmClient) {
+    let serviceAccount = null;
+    if (fcmServiceAccountPath) {
+      try {
+        serviceAccount = loadFcmServiceAccount(fcmServiceAccountPath);
+      } catch (err) {
+        console.error('[vps] Falha ao carregar FCM_SERVICE_ACCOUNT_PATH:', err.message);
+      }
+    }
+    resolvedFcmClient = createFcmClient({ serviceAccount });
+  }
+
+  // Hub SSE em memória: userId -> Set<{ res, pcId, deviceType, timer }>
+  const sseClients = new Map();
+
+  const emitUserEvent = (userId, eventName, payload) => {
+    const clients = sseClients.get(userId);
+    if (!clients || clients.size === 0) return;
+    const frame = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const client of clients) {
+      try {
+        client.res.write(frame);
+      } catch {
+        // Cliente desconectado será limpo no evento 'close'
+      }
+    }
+  };
+
+  const dispatchFcmForUser = async (userId, { eventType, productId = null, title = '', body = '', level = null, extra = {} }) => {
+    const tokens = db.listActiveFcmTokens(userId);
+    if (!tokens.length || !resolvedFcmClient?.enabled) {
+      return { skipped: !resolvedFcmClient?.enabled, sent: 0, failed: 0, level: level ?? resolveNotificationLevel({ eventType }) };
+    }
+    const userData = db.getUserData(userId);
+    const product = productId ? (userData.products ?? []).find(p => p.id === productId) ?? null : null;
+    const resolvedLevel = resolveNotificationLevel({
+      eventType,
+      product,
+      settings: userData.settings,
+      explicitLevel: level,
+    });
+    const result = await resolvedFcmClient.sendToTokens(tokens, {
+      eventType,
+      level: resolvedLevel,
+      productId: productId ?? '',
+      productName: product?.name ?? '',
+      productUrl: product?.url ?? '',
+      title,
+      body,
+      at: new Date().toISOString(),
+      ...extra,
+    });
+    for (const badToken of result.invalidTokens ?? []) {
+      db.clearFcmToken(badToken);
+    }
+    return { ...result, level: resolvedLevel };
+  };
 
   const rateLimitEnabled = rateLimit.enabled ?? true;
   const rateLimitWindowMs = rateLimit.windowMs ?? 60_000;
@@ -182,7 +249,12 @@ export function createVpsServer({
       }
 
       if (req.method === 'GET' && url.pathname === '/health') {
-        return sendJson(200, { ok: true, service: 'vigia-vps', oauthConfigured: Boolean(googleClientId && googleClientSecret) });
+        return sendJson(200, {
+          ok: true,
+          service: 'vigia-vps',
+          oauthConfigured: Boolean(googleClientId && googleClientSecret),
+          fcmConfigured: Boolean(resolvedFcmClient?.enabled),
+        });
       }
 
       if (req.method === 'GET' && url.pathname === '/auth/google/start') {
@@ -305,10 +377,13 @@ export function createVpsServer({
         const session = db.createSession(user.id, {
           ttlDays: sessionTtlDays,
           deviceLabel: String(body.deviceLabel ?? ''),
+          deviceType: body.deviceType === 'android' ? 'android' : 'desktop',
         });
         return sendJson(200, {
           sessionToken: session.token,
           expiresAt: session.expiresAt,
+          deviceType: session.deviceType,
+          paired: session.deviceType === 'desktop',
           user: {
             id: user.id,
             email: user.email,
@@ -334,7 +409,128 @@ export function createVpsServer({
         }
 
         if (req.method === 'GET' && url.pathname === '/api/me') {
-          return sendJson(200, { user: session.user });
+          return sendJson(200, {
+            user: session.user,
+            deviceType: session.deviceType,
+            paired: session.paired,
+            pairedDevice: session.pairedDevice,
+          });
+        }
+
+        // Pareamento de dispositivo Android (permitido antes de estar pareado)
+        if (req.method === 'POST' && url.pathname === '/api/devices/pair') {
+          const body = await readJsonBody(req, 16384);
+          const result = db.redeemPairingToken({
+            token: body.token,
+            userId: session.user.id,
+            sessionTokenHash: session.tokenHash,
+            deviceName: body.deviceName ?? session.deviceLabel,
+            platform: body.platform ?? 'android',
+            fcmToken: body.fcmToken ?? '',
+          });
+          if (!result.ok) {
+            const status = result.code === 'USER_MISMATCH' ? 403 : 400;
+            return sendJson(status, { error: result.error, code: result.code });
+          }
+          emitUserEvent(session.user.id, 'devices_updated', {
+            action: 'paired',
+            device: result.device,
+          });
+          return sendJson(200, { ok: true, paired: true, device: result.device });
+        }
+
+        if (req.method === 'GET' && url.pathname === '/api/updates/latest') {
+          const platform = url.searchParams.get('platform') === 'android' ? 'android' : 'desktop';
+          const manifestFile = platform === 'android' ? 'latest-android.json' : 'latest.json';
+          try {
+            const manifest = JSON.parse(readFileSync(join(releasesDir, manifestFile), 'utf8'));
+            if (!manifest?.version || !manifest?.filename || !manifest?.sha256) {
+              return sendJson(200, { available: false, platform });
+            }
+            return sendJson(200, { available: true, platform, ...manifest });
+          } catch (err) {
+            if (err.code === 'ENOENT') return sendJson(200, { available: false, platform });
+            throw err;
+          }
+        }
+
+        if (req.method === 'GET' && url.pathname.startsWith('/api/updates/download/')) {
+          const requested = safeDecodeParam(url.pathname.slice('/api/updates/download/'.length));
+          const safeName = basename(requested);
+          if (!safeName || safeName !== requested || !/^[a-zA-Z0-9._-]+\.(?:tar\.gz|exe|apk)$/.test(safeName)) {
+            return sendJson(400, { error: 'Nome de arquivo de atualização inválido.' });
+          }
+          const filePath = join(releasesDir, safeName);
+          let fileStat;
+          try {
+            fileStat = statSync(filePath);
+          } catch (err) {
+            if (err.code === 'ENOENT') return sendJson(404, { error: 'Pacote de atualização não encontrado.' });
+            throw err;
+          }
+          req.setTimeout(300_000);
+          res.setTimeout(300_000);
+          const contentType = safeName.endsWith('.apk')
+            ? 'application/vnd.android.package-archive'
+            : safeName.endsWith('.exe')
+              ? 'application/octet-stream'
+              : 'application/gzip';
+          res.writeHead(200, {
+            'Content-Type': contentType,
+            'Content-Length': String(fileStat.size),
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          const stream = createReadStream(filePath);
+          stream.on('error', err => {
+            console.error('[vps] Erro ao ler pacote de atualização:', err);
+            if (!res.headersSent) {
+              sendJson(500, { error: 'Erro interno do servidor.' });
+            } else {
+              res.destroy();
+            }
+          });
+          stream.pipe(res);
+          return;
+        }
+
+        // Guard de pareamento: sessões Android só acessam dados/controles após ler QR Code do PC
+        if (session.deviceType === 'android' && !session.paired) {
+          return sendJson(403, {
+            error: 'Dispositivo Android ainda não pareado. Leia o QR Code gerado no computador.',
+            code: 'PAIRING_REQUIRED',
+          });
+        }
+
+        // Stream SSE para atualizações em tempo real (< 1s) sem polling pesado
+        if (req.method === 'GET' && url.pathname === '/api/events/stream') {
+          req.setTimeout(0);
+          res.setTimeout(0);
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream; charset=utf-8',
+            'Cache-Control': 'no-cache, no-store, no-transform',
+            Connection: 'keep-alive',
+            'X-Accel-Buffering': 'no',
+          });
+          const pcId = String(url.searchParams.get('pcId') ?? '').trim().slice(0, 100) || null;
+          let bucket = sseClients.get(session.user.id);
+          if (!bucket) {
+            bucket = new Set();
+            sseClients.set(session.user.id, bucket);
+          }
+          const client = { res, pcId, deviceType: session.deviceType, timer: null };
+          bucket.add(client);
+          res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, deviceType: session.deviceType, pcId, at: new Date().toISOString() })}\n\n`);
+          client.timer = setInterval(() => {
+            try { res.write(': keepalive\n\n'); } catch {}
+          }, sseKeepaliveMs);
+          client.timer.unref?.();
+          req.on('close', () => {
+            clearInterval(client.timer);
+            bucket.delete(client);
+            if (bucket.size === 0) sseClients.delete(session.user.id);
+          });
+          return;
         }
 
         if (req.method === 'GET' && url.pathname === '/api/user/data') {
@@ -356,56 +552,291 @@ export function createVpsServer({
           const saved = db.saveUserData(session.user.id, {
             products: body.products,
             settings: body.settings ?? {},
+            baseVersion: body.baseVersion ?? null,
           });
-          return sendJson(200, { ok: true, ...saved });
+          if (saved.conflict) {
+            return sendJson(409, {
+              error: 'Conflito de versão: os dados foram atualizados por outro dispositivo.',
+              code: 'VERSION_CONFLICT',
+              currentVersion: saved.currentVersion,
+              data: saved.data,
+            });
+          }
+          emitUserEvent(session.user.id, 'config_updated', {
+            version: saved.version,
+            updatedAt: saved.updatedAt,
+            source: session.deviceType,
+          });
+          return sendJson(200, { ok: true, version: saved.version, updatedAt: saved.updatedAt });
         }
 
-        if (req.method === 'GET' && url.pathname === '/api/updates/latest') {
-          try {
-            const manifest = JSON.parse(readFileSync(join(releasesDir, 'latest.json'), 'utf8'));
-            if (!manifest?.version || !manifest?.filename || !manifest?.sha256) {
-              return sendJson(200, { available: false });
-            }
-            return sendJson(200, { available: true, ...manifest });
-          } catch (err) {
-            if (err.code === 'ENOENT') return sendJson(200, { available: false });
-            throw err;
+        // --- PCs & Heartbeat ---
+
+        if (req.method === 'POST' && url.pathname === '/api/pcs/heartbeat') {
+          if (session.deviceType === 'android') {
+            return sendJson(403, { error: 'Apenas instâncias de computador podem enviar heartbeat de PC.' });
           }
+          const body = await readJsonBody(req, 65536);
+          let hb;
+          try {
+            hb = db.upsertPcHeartbeat(session.user.id, {
+              pcId: body.pcId,
+              name: body.name ?? session.deviceLabel,
+              appVersion: body.appVersion ?? '',
+              profilesStatus: body.profilesStatus ?? {},
+            });
+          } catch (err) {
+            return sendJson(400, { error: err.message });
+          }
+          if (hb.becameOnline || hb.profilesChanged) {
+            emitUserEvent(session.user.id, 'pcs_updated', { pcs: hb.pcs });
+          }
+          if (hb.becameOnline) {
+            emitUserEvent(session.user.id, 'monitoring_schedule', hb.schedule);
+          }
+          return sendJson(200, { ok: true, pcId: hb.pcId, pcs: hb.pcs, schedule: hb.schedule });
         }
 
-        if (req.method === 'GET' && url.pathname.startsWith('/api/updates/download/')) {
-          const requested = safeDecodeParam(url.pathname.slice('/api/updates/download/'.length));
-          const safeName = basename(requested);
-          if (!safeName || safeName !== requested || !/^[a-zA-Z0-9._-]+\.(?:tar\.gz|exe)$/.test(safeName)) {
-            return sendJson(400, { error: 'Nome de arquivo de atualização inválido.' });
+        if (req.method === 'GET' && url.pathname === '/api/pcs') {
+          return sendJson(200, {
+            pcs: db.listPcs(session.user.id),
+            schedule: db.computeMonitoringSchedule(session.user.id),
+          });
+        }
+
+        // --- Gestão de Dispositivos Pareados (QR Code) ---
+
+        if (req.method === 'POST' && url.pathname === '/api/devices/pairing-token') {
+          if (session.deviceType === 'android') {
+            return sendJson(403, { error: 'Gere o QR Code a partir do computador.' });
           }
-          const filePath = join(releasesDir, safeName);
-          let fileStat;
+          const body = await readJsonBody(req, 16384);
+          let created;
           try {
-            fileStat = statSync(filePath);
+            created = db.createPairingToken(session.user.id, body.pcId, { ttlSeconds: 120 });
           } catch (err) {
-            if (err.code === 'ENOENT') return sendJson(404, { error: 'Pacote de atualização não encontrado.' });
-            throw err;
+            return sendJson(400, { error: err.message });
           }
-          req.setTimeout(300_000);
-          res.setTimeout(300_000);
-          res.writeHead(200, {
-            'Content-Type': safeName.endsWith('.exe') ? 'application/octet-stream' : 'application/gzip',
-            'Content-Length': String(fileStat.size),
-            'Cache-Control': 'no-store',
-            'X-Content-Type-Options': 'nosniff',
+          return sendJson(200, {
+            ok: true,
+            token: created.token,
+            expiresAt: created.expiresAt,
+            qrPayload: JSON.stringify({
+              v: 1,
+              vpsUrl: normalizedBaseUrl,
+              token: created.token,
+            }),
           });
-          const stream = createReadStream(filePath);
-          stream.on('error', err => {
-            console.error('[vps] Erro ao ler pacote de atualização:', err);
-            if (!res.headersSent) {
-              sendJson(500, { error: 'Erro interno do servidor.' });
-            } else {
-              res.destroy();
-            }
+        }
+
+        if (req.method === 'GET' && url.pathname === '/api/devices') {
+          return sendJson(200, { devices: db.listPairedDevices(session.user.id) });
+        }
+
+        if (req.method === 'PUT' && url.pathname === '/api/devices/fcm-token') {
+          const body = await readJsonBody(req, 8192);
+          const fcmToken = String(body.fcmToken ?? '').trim();
+          if (!fcmToken) return sendJson(400, { error: 'fcmToken é obrigatório.' });
+          const ok = db.updatePairedDeviceFcmToken(session.tokenHash, fcmToken);
+          if (!ok) return sendJson(404, { error: 'Dispositivo pareado não encontrado para esta sessão.' });
+          return sendJson(200, { ok: true });
+        }
+
+        if (req.method === 'DELETE' && url.pathname.startsWith('/api/devices/')) {
+          const deviceId = safeDecodeParam(url.pathname.slice('/api/devices/'.length));
+          if (!deviceId) return sendJson(400, { error: 'deviceId inválido.' });
+          const revoked = db.revokePairedDevice(session.user.id, deviceId);
+          if (!revoked) return sendJson(404, { error: 'Dispositivo não encontrado.' });
+          emitUserEvent(session.user.id, 'devices_updated', { action: 'revoked', deviceId });
+          return sendJson(200, { ok: true, devices: db.listPairedDevices(session.user.id) });
+        }
+
+        // --- Controle Remoto de Monitoramento & Defasagem Multi-PC ---
+
+        if (req.method === 'GET' && url.pathname === '/api/monitoring/state') {
+          return sendJson(200, db.computeMonitoringSchedule(session.user.id));
+        }
+
+        if (req.method === 'POST' && url.pathname === '/api/monitoring/control') {
+          const body = await readJsonBody(req, 16384);
+          let running;
+          if (body.action === 'start') running = true;
+          else if (body.action === 'stop') running = false;
+          else if (typeof body.running === 'boolean') running = body.running;
+
+          let schedule;
+          try {
+            schedule = db.setMonitoringState(session.user.id, {
+              running,
+              intervalSeconds: body.intervalSeconds,
+              updatedBy: session.deviceType === 'android'
+                ? (session.pairedDevice?.deviceName || 'Android')
+                : (body.pcId || session.deviceLabel || 'PC'),
+            });
+          } catch (err) {
+            return sendJson(400, { error: err.message });
+          }
+          emitUserEvent(session.user.id, 'monitoring_schedule', schedule);
+          return sendJson(200, { ok: true, ...schedule });
+        }
+
+        // --- Telemetria ao Vivo (Deltas) ---
+
+        if (req.method === 'GET' && url.pathname === '/api/runtime/state') {
+          return sendJson(200, {
+            runtime: db.getRuntimeState(session.user.id),
+            pcs: db.listPcs(session.user.id),
+            monitoring: db.computeMonitoringSchedule(session.user.id),
+            recentEvents: db.listNotificationEvents(session.user.id, { limit: 30 }),
+            recentPurchases: db.listPurchaseClaims(session.user.id, { limit: 30 }),
           });
-          stream.pipe(res);
-          return;
+        }
+
+        if (req.method === 'PATCH' && url.pathname === '/api/runtime/deltas') {
+          if (session.deviceType === 'android') {
+            return sendJson(403, { error: 'Apenas computadores podem enviar deltas de monitoramento.' });
+          }
+          const body = await readJsonBody(req, 512 * 1024);
+          if (!Array.isArray(body.deltas)) {
+            return sendJson(400, { error: 'O campo deltas deve ser uma lista.' });
+          }
+          const pcId = String(body.pcId ?? session.deviceLabel ?? '').trim();
+          const updated = db.applyRuntimeDeltas(session.user.id, pcId, body.deltas);
+          if (updated.length > 0) {
+            emitUserEvent(session.user.id, 'runtime_updated', { pcId, deltas: updated });
+          }
+          return sendJson(200, { ok: true, updatedCount: updated.length, deltas: updated });
+        }
+
+        // --- Lock Atômico de Compra Multi-PC (Purchase Claim) ---
+
+        if (req.method === 'POST' && url.pathname === '/api/purchases/claim') {
+          if (session.deviceType === 'android') {
+            return sendJson(403, { error: 'Compras são executadas apenas pelo computador.' });
+          }
+          const body = await readJsonBody(req, 32768);
+          let result;
+          try {
+            result = db.claimPurchase(session.user.id, {
+              productId: body.productId,
+              pcId: body.pcId ?? session.deviceLabel,
+              leaseSeconds: body.leaseSeconds ?? 180,
+              cooldownSeconds: body.cooldownSeconds ?? 300,
+              details: body.details ?? {},
+            });
+          } catch (err) {
+            return sendJson(400, { error: err.message });
+          }
+          if (!result.granted) {
+            return sendJson(409, result);
+          }
+          emitUserEvent(session.user.id, 'purchase_updated', {
+            action: 'claimed',
+            claimId: result.claimId,
+            productId: result.productId,
+            pcId: result.pcId,
+          });
+          return sendJson(200, result);
+        }
+
+        if (req.method === 'POST' && url.pathname.startsWith('/api/purchases/claim/') && url.pathname.endsWith('/complete')) {
+          if (session.deviceType === 'android') {
+            return sendJson(403, { error: 'Compras são finalizadas apenas pelo computador.' });
+          }
+          const claimId = safeDecodeParam(url.pathname.slice('/api/purchases/claim/'.length, -'/complete'.length));
+          const body = await readJsonBody(req, 65536);
+          let result;
+          try {
+            result = db.completePurchaseClaim(session.user.id, claimId, body.pcId ?? '', {
+              status: body.status,
+              details: body.details ?? {},
+            });
+          } catch (err) {
+            return sendJson(400, { error: err.message });
+          }
+          if (!result.ok) {
+            const status = result.code === 'FORBIDDEN' ? 403 : 404;
+            return sendJson(status, { error: result.error, code: result.code });
+          }
+          emitUserEvent(session.user.id, 'purchase_updated', {
+            action: 'completed',
+            claim: result.claim,
+          });
+
+          const eventType = result.claim.status === 'pix_pending'
+            ? 'PIX_GERADO'
+            : result.claim.status === 'completed'
+              ? 'COMPRA_REALIZADA'
+              : 'COMPRA_FALHOU';
+
+          const recorded = db.recordNotificationEvent(session.user.id, {
+            productId: result.claim.productId,
+            eventType,
+            dedupeKey: `purchase:${result.claim.claimId}:${eventType}`,
+            payload: result.claim.details,
+            dedupeWindowSeconds: 300,
+          });
+
+          let fcmResult = null;
+          if (!recorded.deduplicated) {
+            fcmResult = await dispatchFcmForUser(session.user.id, {
+              eventType,
+              productId: result.claim.productId,
+              title: body.title ?? (eventType === 'PIX_GERADO' ? 'PIX gerado — aguardando pagamento' : eventType === 'COMPRA_REALIZADA' ? 'Compra realizada!' : 'Falha na compra automática'),
+              body: body.message ?? '',
+              extra: {
+                claimId: result.claim.claimId,
+                pixCode: result.claim.details?.pixCode ?? '',
+                total: result.claim.details?.total ?? '',
+              },
+            });
+          }
+          return sendJson(200, { ok: true, claim: result.claim, fcm: fcmResult });
+        }
+
+        // --- Notificações (Alertas com Deduplicação + FCM) ---
+
+        if (req.method === 'POST' && url.pathname === '/api/notifications/emit') {
+          if (session.deviceType === 'android') {
+            return sendJson(403, { error: 'Apenas computadores podem emitir alertas de monitoramento.' });
+          }
+          const body = await readJsonBody(req, 65536);
+          let recorded;
+          try {
+            recorded = db.recordNotificationEvent(session.user.id, {
+              productId: body.productId ?? null,
+              eventType: body.eventType,
+              dedupeKey: body.dedupeKey,
+              payload: body.payload ?? {},
+              dedupeWindowSeconds: body.dedupeWindowSeconds ?? 60,
+            });
+          } catch (err) {
+            return sendJson(400, { error: err.message });
+          }
+          if (recorded.deduplicated) {
+            return sendJson(200, { ok: true, deduplicated: true, eventId: recorded.eventId });
+          }
+          emitUserEvent(session.user.id, 'notification_event', recorded.event);
+          const fcmResult = await dispatchFcmForUser(session.user.id, {
+            eventType: recorded.event.eventType,
+            productId: recorded.event.productId,
+            title: String(body.title ?? recorded.event.eventType),
+            body: String(body.body ?? ''),
+            level: body.level ?? null,
+            extra: {
+              eventId: recorded.event.eventId,
+              ...(body.extra && typeof body.extra === 'object' ? body.extra : {}),
+            },
+          });
+          return sendJson(200, { ok: true, deduplicated: false, event: recorded.event, fcm: fcmResult });
+        }
+
+        if (req.method === 'GET' && url.pathname === '/api/notifications/history') {
+          const limit = Number(url.searchParams.get('limit') ?? 50);
+          return sendJson(200, {
+            events: db.listNotificationEvents(session.user.id, { limit }),
+            purchases: db.listPurchaseClaims(session.user.id, { limit }),
+          });
         }
 
         // Rotas de administrador
@@ -465,6 +896,13 @@ export function createVpsServer({
     server,
     db,
     async close() {
+      for (const bucket of sseClients.values()) {
+        for (const client of bucket) {
+          clearInterval(client.timer);
+          try { client.res.end(); } catch {}
+        }
+      }
+      sseClients.clear();
       server.closeAllConnections();
       if (server.listening) {
         await new Promise(resolveClose => server.close(resolveClose));

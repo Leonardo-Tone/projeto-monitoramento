@@ -48,6 +48,7 @@ export function openDatabase(dbPath) {
       token_hash TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       device_label TEXT NOT NULL DEFAULT '',
+      device_type TEXT NOT NULL DEFAULT 'desktop',
       created_at TEXT NOT NULL,
       expires_at TEXT NOT NULL,
       last_seen_at TEXT NOT NULL
@@ -75,7 +76,100 @@ export function openDatabase(dbPath) {
       created_at TEXT NOT NULL,
       expires_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS pc_devices (
+      pc_id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL DEFAULT '',
+      app_version TEXT NOT NULL DEFAULT '',
+      profiles_status_json TEXT NOT NULL DEFAULT '{}',
+      last_seen_at TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS pairing_tokens (
+      token_hash TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      pc_id TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      used_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS paired_devices (
+      device_id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      pc_id TEXT NOT NULL,
+      session_token_hash TEXT NOT NULL,
+      device_name TEXT NOT NULL DEFAULT '',
+      platform TEXT NOT NULL DEFAULT 'android',
+      fcm_token TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      last_seen_at TEXT NOT NULL,
+      revoked_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS monitoring_state (
+      user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      running INTEGER NOT NULL DEFAULT 0,
+      interval_seconds INTEGER NOT NULL DEFAULT 30 CHECK (interval_seconds >= 15 AND interval_seconds <= 120),
+      epoch_ms INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL,
+      updated_by TEXT NOT NULL DEFAULT ''
+    );
+
+    CREATE TABLE IF NOT EXISTS product_runtime_state (
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      product_id TEXT NOT NULL,
+      price REAL,
+      available INTEGER,
+      eligible INTEGER,
+      seller TEXT,
+      delivery TEXT,
+      freight REAL,
+      error TEXT,
+      observation TEXT,
+      last_checked_at TEXT,
+      reported_by_pc_id TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (user_id, product_id)
+    );
+
+    CREATE TABLE IF NOT EXISTS purchase_claims (
+      claim_id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      product_id TEXT NOT NULL,
+      pc_id TEXT NOT NULL,
+      status TEXT NOT NULL CHECK (status IN ('in_progress', 'completed', 'pix_pending', 'failed')),
+      details_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL,
+      lease_expires_at TEXT NOT NULL,
+      finished_at TEXT
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_purchase_claims_lookup
+      ON purchase_claims (user_id, product_id, status, created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS notification_events (
+      event_id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      product_id TEXT,
+      event_type TEXT NOT NULL,
+      dedupe_key TEXT NOT NULL,
+      payload_json TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_notification_events_dedupe
+      ON notification_events (user_id, dedupe_key, created_at DESC);
   `);
+
+  // Migração segura para bancos SQLite já existentes antes da Fase 1 Android
+  try {
+    db.exec("ALTER TABLE sessions ADD COLUMN device_type TEXT NOT NULL DEFAULT 'desktop'");
+  } catch {
+    // Coluna já existe
+  }
 
   const nowIso = () => new Date().toISOString();
 
@@ -222,25 +316,27 @@ export function openDatabase(dbPath) {
       return row.userId;
     },
 
-    createSession(userId, { ttlDays = 30, deviceLabel = '' } = {}) {
+    createSession(userId, { ttlDays = 30, deviceLabel = '', deviceType = 'desktop' } = {}) {
       const token = randomBytes(32).toString('base64url');
       const tokenHash = hashToken(token);
+      const safeType = deviceType === 'android' ? 'android' : 'desktop';
       const now = Date.now();
       const expiresAt = new Date(now + ttlDays * 24 * 60 * 60 * 1000).toISOString();
       const nowStr = new Date(now).toISOString();
       db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(nowStr);
       db.prepare(`
-        INSERT INTO sessions (token_hash, user_id, device_label, created_at, expires_at, last_seen_at)
-        VALUES (?, ?, ?, ?, ?, ?)
-      `).run(tokenHash, userId, String(deviceLabel).slice(0, 100), nowStr, expiresAt, nowStr);
-      return { token, expiresAt };
+        INSERT INTO sessions (token_hash, user_id, device_label, device_type, created_at, expires_at, last_seen_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(tokenHash, userId, String(deviceLabel).slice(0, 100), safeType, nowStr, expiresAt, nowStr);
+      return { token, tokenHash, deviceType: safeType, expiresAt };
     },
 
     validateSession(token) {
       if (!token) return null;
       const tokenHash = hashToken(token);
       const row = db.prepare(`
-        SELECT s.token_hash AS tokenHash, s.user_id AS userId, s.expires_at AS expiresAt,
+        SELECT s.token_hash AS tokenHash, s.user_id AS userId, s.device_label AS deviceLabel,
+               s.device_type AS deviceType, s.expires_at AS expiresAt,
                u.id, u.email, u.name, u.picture, u.role, u.last_login_at AS lastLoginAt
         FROM sessions s
         JOIN users u ON u.id = s.user_id
@@ -256,9 +352,26 @@ export function openDatabase(dbPath) {
         db.prepare('DELETE FROM sessions WHERE user_id = ?').run(row.userId);
         return null;
       }
-      db.prepare('UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?').run(nowIso(), tokenHash);
+      const now = nowIso();
+      db.prepare('UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?').run(now, tokenHash);
+      const deviceType = row.deviceType === 'android' ? 'android' : 'desktop';
+      let pairedDevice = null;
+      if (deviceType === 'android') {
+        pairedDevice = db.prepare(`
+          SELECT device_id AS deviceId, pc_id AS pcId, device_name AS deviceName, platform, fcm_token AS fcmToken, created_at AS createdAt
+          FROM paired_devices
+          WHERE session_token_hash = ? AND revoked_at IS NULL
+        `).get(tokenHash) ?? null;
+        if (pairedDevice) {
+          db.prepare('UPDATE paired_devices SET last_seen_at = ? WHERE device_id = ?').run(now, pairedDevice.deviceId);
+        }
+      }
       return {
         tokenHash,
+        deviceLabel: row.deviceLabel,
+        deviceType,
+        paired: deviceType === 'desktop' ? true : Boolean(pairedDevice),
+        pairedDevice,
         user: {
           id: row.id,
           email: row.email,
@@ -272,7 +385,9 @@ export function openDatabase(dbPath) {
 
     revokeSession(token) {
       if (!token) return false;
-      const res = db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashToken(token));
+      const tokenHash = hashToken(token);
+      db.prepare("UPDATE paired_devices SET revoked_at = ?, fcm_token = '' WHERE session_token_hash = ? AND revoked_at IS NULL").run(nowIso(), tokenHash);
+      const res = db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
       return res.changes > 0;
     },
 
@@ -290,11 +405,19 @@ export function openDatabase(dbPath) {
       };
     },
 
-    saveUserData(userId, { products, settings }) {
+    saveUserData(userId, { products, settings, baseVersion = null }) {
       const now = nowIso();
       const productsJson = JSON.stringify(Array.isArray(products) ? products : []);
       const settingsJson = JSON.stringify(settings && typeof settings === 'object' ? settings : {});
       const existing = db.prepare('SELECT version FROM user_data WHERE user_id = ?').get(userId);
+      const currentVersion = existing ? existing.version : 0;
+      if (baseVersion !== null && baseVersion !== undefined && Number(baseVersion) !== currentVersion) {
+        return {
+          conflict: true,
+          currentVersion,
+          data: this.getUserData(userId),
+        };
+      }
       if (existing) {
         const nextVersion = existing.version + 1;
         db.prepare(`
@@ -302,13 +425,588 @@ export function openDatabase(dbPath) {
           SET products_json = ?, settings_json = ?, version = ?, updated_at = ?
           WHERE user_id = ?
         `).run(productsJson, settingsJson, nextVersion, now, userId);
-        return { version: nextVersion, updatedAt: now };
+        return { conflict: false, version: nextVersion, updatedAt: now };
       }
       db.prepare(`
         INSERT INTO user_data (user_id, products_json, settings_json, version, updated_at)
         VALUES (?, ?, ?, 1, ?)
       `).run(userId, productsJson, settingsJson, now);
-      return { version: 1, updatedAt: now };
+      return { conflict: false, version: 1, updatedAt: now };
+    },
+
+    // --- PCs & Heartbeat ---
+
+    upsertPcHeartbeat(userId, { pcId, name = '', appVersion = '', profilesStatus = {} }) {
+      const safePcId = String(pcId ?? '').trim().slice(0, 100);
+      if (!safePcId) throw new Error('pcId é obrigatório.');
+      const now = nowIso();
+      const safeName = String(name ?? '').trim().slice(0, 100);
+      const safeVersion = String(appVersion ?? '').trim().slice(0, 40);
+      const profilesJson = JSON.stringify(profilesStatus && typeof profilesStatus === 'object' ? profilesStatus : {});
+      const existing = db.prepare('SELECT pc_id, user_id AS userId, profiles_status_json AS profilesStatusJson, last_seen_at AS lastSeenAt FROM pc_devices WHERE pc_id = ?').get(safePcId);
+      if (existing && existing.userId !== userId) {
+        throw new Error('Este pcId pertence a outro usuário.');
+      }
+      const wasOnline = existing ? (Date.now() - Date.parse(existing.lastSeenAt)) <= 90_000 : false;
+      const profilesChanged = !existing || existing.profilesStatusJson !== profilesJson;
+      if (existing) {
+        db.prepare(`
+          UPDATE pc_devices
+          SET name = ?, app_version = ?, profiles_status_json = ?, last_seen_at = ?
+          WHERE pc_id = ?
+        `).run(safeName || safePcId, safeVersion, profilesJson, now, safePcId);
+      } else {
+        db.prepare(`
+          INSERT INTO pc_devices (pc_id, user_id, name, app_version, profiles_status_json, last_seen_at, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+        `).run(safePcId, userId, safeName || safePcId, safeVersion, profilesJson, now, now);
+      }
+      return {
+        pcId: safePcId,
+        becameOnline: !wasOnline,
+        profilesChanged,
+        pcs: this.listPcs(userId),
+        schedule: this.computeMonitoringSchedule(userId),
+      };
+    },
+
+    listPcs(userId, { onlineWindowMs = 90_000, nowMs = Date.now() } = {}) {
+      const rows = db.prepare(`
+        SELECT pc_id AS pcId, name, app_version AS appVersion, profiles_status_json AS profilesStatusJson,
+               last_seen_at AS lastSeenAt, created_at AS createdAt
+        FROM pc_devices
+        WHERE user_id = ?
+        ORDER BY created_at ASC, pc_id ASC
+      `).all(userId);
+      return rows.map(row => {
+        const lastSeenMs = Date.parse(row.lastSeenAt);
+        const online = Number.isFinite(lastSeenMs) && (nowMs - lastSeenMs) <= onlineWindowMs;
+        let profilesStatus = {};
+        try { profilesStatus = JSON.parse(row.profilesStatusJson); } catch {}
+        return {
+          pcId: row.pcId,
+          name: row.name,
+          appVersion: row.appVersion,
+          profilesStatus,
+          online,
+          lastSeenAt: row.lastSeenAt,
+          createdAt: row.createdAt,
+        };
+      });
+    },
+
+    // --- Controle de Monitoramento e Defasagem Multi-PC ---
+
+    getMonitoringStateRow(userId) {
+      const row = db.prepare(`
+        SELECT running, interval_seconds AS intervalSeconds, epoch_ms AS epochMs, updated_at AS updatedAt, updated_by AS updatedBy
+        FROM monitoring_state
+        WHERE user_id = ?
+      `).get(userId);
+      if (!row) {
+        return { running: false, intervalSeconds: 30, epochMs: 0, updatedAt: null, updatedBy: '' };
+      }
+      return {
+        running: Boolean(row.running),
+        intervalSeconds: row.intervalSeconds,
+        epochMs: row.epochMs,
+        updatedAt: row.updatedAt,
+        updatedBy: row.updatedBy,
+      };
+    },
+
+    computeMonitoringSchedule(userId, { onlineWindowMs = 90_000, nowMs = Date.now() } = {}) {
+      const state = this.getMonitoringStateRow(userId);
+      const onlinePcs = this.listPcs(userId, { onlineWindowMs, nowMs }).filter(pc => pc.online);
+      const activePcCount = onlinePcs.length;
+      const intervalMs = state.intervalSeconds * 1000;
+      const effectiveIntervalMs = activePcCount > 0 ? Math.floor(intervalMs / activePcCount) : intervalMs;
+      const slots = onlinePcs.map((pc, slotIndex) => ({
+        pcId: pc.pcId,
+        name: pc.name,
+        slotIndex,
+        offsetMs: Math.floor((slotIndex / activePcCount) * intervalMs),
+      }));
+      return {
+        running: state.running,
+        intervalSeconds: state.intervalSeconds,
+        intervalMs,
+        epochMs: state.epochMs,
+        updatedAt: state.updatedAt,
+        updatedBy: state.updatedBy,
+        activePcCount,
+        effectiveIntervalMs,
+        slots,
+      };
+    },
+
+    setMonitoringState(userId, { running, intervalSeconds, updatedBy = '' } = {}) {
+      const current = this.getMonitoringStateRow(userId);
+      const nextRunning = typeof running === 'boolean' ? running : current.running;
+      let nextInterval = current.intervalSeconds;
+      if (intervalSeconds !== undefined && intervalSeconds !== null) {
+        const parsed = Number(intervalSeconds);
+        if (!Number.isInteger(parsed) || parsed < 15 || parsed > 120) {
+          throw new Error('O intervalo de monitoramento deve ser um número inteiro entre 15 e 120 segundos.');
+        }
+        nextInterval = parsed;
+      }
+      const nowMs = Date.now();
+      const nowStr = new Date(nowMs).toISOString();
+      const shouldResetEpoch = (nextRunning && !current.running) || nextInterval !== current.intervalSeconds || !current.epochMs;
+      const nextEpochMs = shouldResetEpoch ? nowMs : current.epochMs;
+      db.prepare(`
+        INSERT INTO monitoring_state (user_id, running, interval_seconds, epoch_ms, updated_at, updated_by)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+          running = excluded.running,
+          interval_seconds = excluded.interval_seconds,
+          epoch_ms = excluded.epoch_ms,
+          updated_at = excluded.updated_at,
+          updated_by = excluded.updated_by
+      `).run(userId, nextRunning ? 1 : 0, nextInterval, nextEpochMs, nowStr, String(updatedBy).slice(0, 100));
+      return this.computeMonitoringSchedule(userId, { nowMs });
+    },
+
+    // --- Pareamento QR Code e Dispositivos Móveis ---
+
+    createPairingToken(userId, pcId, { ttlSeconds = 120 } = {}) {
+      const safePcId = String(pcId ?? '').trim().slice(0, 100);
+      if (!safePcId) throw new Error('pcId é obrigatório para gerar QR Code.');
+      const token = randomBytes(24).toString('base64url');
+      const tokenHash = hashToken(token);
+      const now = Date.now();
+      const nowStr = new Date(now).toISOString();
+      const expiresAt = new Date(now + ttlSeconds * 1000).toISOString();
+      db.prepare('DELETE FROM pairing_tokens WHERE expires_at < ? OR used_at IS NOT NULL').run(nowStr);
+      db.prepare(`
+        INSERT INTO pairing_tokens (token_hash, user_id, pc_id, created_at, expires_at, used_at)
+        VALUES (?, ?, ?, ?, ?, NULL)
+      `).run(tokenHash, userId, safePcId, nowStr, expiresAt);
+      return { token, expiresAt };
+    },
+
+    redeemPairingToken({ token, userId, sessionTokenHash, deviceName = '', platform = 'android', fcmToken = '' }) {
+      const rawToken = String(token ?? '').trim();
+      if (!rawToken) return { ok: false, code: 'INVALID_TOKEN', error: 'Token de pareamento ausente.' };
+      const tokenHash = hashToken(rawToken);
+      const now = nowIso();
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const row = db.prepare(`
+          SELECT token_hash AS tokenHash, user_id AS userId, pc_id AS pcId, expires_at AS expiresAt, used_at AS usedAt
+          FROM pairing_tokens
+          WHERE token_hash = ?
+        `).get(tokenHash);
+        if (!row) {
+          db.exec('ROLLBACK');
+          return { ok: false, code: 'INVALID_TOKEN', error: 'QR Code inválido ou não encontrado.' };
+        }
+        if (row.usedAt) {
+          db.exec('ROLLBACK');
+          return { ok: false, code: 'TOKEN_USED', error: 'Este QR Code já foi utilizado. Gere um novo no computador.' };
+        }
+        if (Date.parse(row.expiresAt) < Date.now()) {
+          db.exec('ROLLBACK');
+          return { ok: false, code: 'TOKEN_EXPIRED', error: 'QR Code expirado. Gere um novo no computador.' };
+        }
+        if (row.userId !== userId) {
+          db.exec('ROLLBACK');
+          return { ok: false, code: 'USER_MISMATCH', error: 'A conta Google no celular precisa ser a mesma logada no computador.' };
+        }
+        db.prepare('UPDATE pairing_tokens SET used_at = ? WHERE token_hash = ?').run(now, tokenHash);
+
+        const existingDevice = db.prepare(`
+          SELECT device_id AS deviceId FROM paired_devices
+          WHERE session_token_hash = ? AND revoked_at IS NULL
+        `).get(sessionTokenHash);
+
+        const safeName = String(deviceName ?? '').trim().slice(0, 100) || 'Dispositivo Android';
+        const safePlatform = String(platform ?? 'android').trim().slice(0, 30) || 'android';
+        const safeFcm = String(fcmToken ?? '').trim().slice(0, 512);
+        let deviceId;
+        if (existingDevice) {
+          deviceId = existingDevice.deviceId;
+          db.prepare(`
+            UPDATE paired_devices
+            SET pc_id = ?, device_name = ?, platform = ?, fcm_token = COALESCE(NULLIF(?, ''), fcm_token), last_seen_at = ?
+            WHERE device_id = ?
+          `).run(row.pcId, safeName, safePlatform, safeFcm, now, deviceId);
+        } else {
+          deviceId = randomUUID();
+          db.prepare(`
+            INSERT INTO paired_devices (device_id, user_id, pc_id, session_token_hash, device_name, platform, fcm_token, created_at, last_seen_at, revoked_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+          `).run(deviceId, userId, row.pcId, sessionTokenHash, safeName, safePlatform, safeFcm, now, now);
+        }
+        db.exec('COMMIT');
+        return {
+          ok: true,
+          device: {
+            deviceId,
+            pcId: row.pcId,
+            deviceName: safeName,
+            platform: safePlatform,
+            createdAt: now,
+          },
+        };
+      } catch (err) {
+        try { db.exec('ROLLBACK'); } catch {}
+        throw err;
+      }
+    },
+
+    listPairedDevices(userId) {
+      return db.prepare(`
+        SELECT device_id AS deviceId, pc_id AS pcId, device_name AS deviceName, platform,
+               CASE WHEN fcm_token != '' THEN 1 ELSE 0 END AS hasFcmToken,
+               created_at AS createdAt, last_seen_at AS lastSeenAt
+        FROM paired_devices
+        WHERE user_id = ? AND revoked_at IS NULL
+        ORDER BY created_at DESC
+      `).all(userId).map(row => ({
+        ...row,
+        hasFcmToken: Boolean(row.hasFcmToken),
+      }));
+    },
+
+    updatePairedDeviceFcmToken(sessionTokenHash, fcmToken) {
+      const safeFcm = String(fcmToken ?? '').trim().slice(0, 512);
+      const res = db.prepare(`
+        UPDATE paired_devices
+        SET fcm_token = ?, last_seen_at = ?
+        WHERE session_token_hash = ? AND revoked_at IS NULL
+      `).run(safeFcm, nowIso(), sessionTokenHash);
+      return res.changes > 0;
+    },
+
+    clearFcmToken(fcmToken) {
+      if (!fcmToken) return;
+      db.prepare("UPDATE paired_devices SET fcm_token = '' WHERE fcm_token = ?").run(String(fcmToken));
+    },
+
+    listActiveFcmTokens(userId) {
+      return db.prepare(`
+        SELECT DISTINCT fcm_token AS fcmToken
+        FROM paired_devices
+        WHERE user_id = ? AND revoked_at IS NULL AND fcm_token != ''
+      `).all(userId).map(r => r.fcmToken);
+    },
+
+    revokePairedDevice(userId, deviceId) {
+      const row = db.prepare(`
+        SELECT device_id AS deviceId, session_token_hash AS sessionTokenHash
+        FROM paired_devices
+        WHERE user_id = ? AND device_id = ? AND revoked_at IS NULL
+      `).get(userId, String(deviceId ?? ''));
+      if (!row) return false;
+      const now = nowIso();
+      db.prepare("UPDATE paired_devices SET revoked_at = ?, fcm_token = '' WHERE device_id = ?").run(now, row.deviceId);
+      db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(row.sessionTokenHash);
+      return true;
+    },
+
+    // --- Telemetria por Delta ---
+
+    applyRuntimeDeltas(userId, pcId, deltas) {
+      if (!Array.isArray(deltas) || deltas.length === 0) return [];
+      const safePcId = String(pcId ?? '').trim().slice(0, 100);
+      const now = nowIso();
+      const updated = [];
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const selectStmt = db.prepare(`
+          SELECT product_id AS productId, price, available, eligible, seller, delivery, freight, error, observation, last_checked_at AS lastCheckedAt
+          FROM product_runtime_state
+          WHERE user_id = ? AND product_id = ?
+        `);
+        const upsertStmt = db.prepare(`
+          INSERT INTO product_runtime_state (
+            user_id, product_id, price, available, eligible, seller, delivery, freight,
+            error, observation, last_checked_at, reported_by_pc_id, updated_at
+          )
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(user_id, product_id) DO UPDATE SET
+            price = excluded.price,
+            available = excluded.available,
+            eligible = excluded.eligible,
+            seller = excluded.seller,
+            delivery = excluded.delivery,
+            freight = excluded.freight,
+            error = excluded.error,
+            observation = excluded.observation,
+            last_checked_at = excluded.last_checked_at,
+            reported_by_pc_id = excluded.reported_by_pc_id,
+            updated_at = excluded.updated_at
+        `);
+
+        for (const item of deltas.slice(0, 100)) {
+          const productId = String(item?.productId ?? '').trim().slice(0, 100);
+          if (!productId) continue;
+          const prev = selectStmt.get(userId, productId) ?? {};
+          const next = {
+            productId,
+            price: 'price' in item ? (item.price === null ? null : Number(item.price)) : (prev.price ?? null),
+            available: 'available' in item ? (item.available === null ? null : (item.available ? 1 : 0)) : (prev.available ?? null),
+            eligible: 'eligible' in item ? (item.eligible === null ? null : (item.eligible ? 1 : 0)) : (prev.eligible ?? null),
+            seller: 'seller' in item ? (item.seller === null ? null : String(item.seller).slice(0, 200)) : (prev.seller ?? null),
+            delivery: 'delivery' in item ? (item.delivery === null ? null : String(item.delivery).slice(0, 200)) : (prev.delivery ?? null),
+            freight: 'freight' in item ? (item.freight === null ? null : Number(item.freight)) : (prev.freight ?? null),
+            error: 'error' in item ? (item.error === null ? null : String(item.error).slice(0, 300)) : (prev.error ?? null),
+            observation: 'observation' in item ? (item.observation === null ? null : String(item.observation).slice(0, 100)) : (prev.observation ?? null),
+            lastCheckedAt: 'lastCheckedAt' in item ? (item.lastCheckedAt === null ? null : String(item.lastCheckedAt).slice(0, 60)) : (prev.lastCheckedAt ?? now),
+          };
+          if (next.price !== null && !Number.isFinite(next.price)) next.price = null;
+          if (next.freight !== null && !Number.isFinite(next.freight)) next.freight = null;
+
+          upsertStmt.run(
+            userId, productId, next.price, next.available, next.eligible, next.seller,
+            next.delivery, next.freight, next.error, next.observation, next.lastCheckedAt, safePcId, now
+          );
+          updated.push({
+            ...next,
+            available: next.available === null ? null : Boolean(next.available),
+            eligible: next.eligible === null ? null : Boolean(next.eligible),
+            reportedByPcId: safePcId,
+            updatedAt: now,
+          });
+        }
+        db.exec('COMMIT');
+        return updated;
+      } catch (err) {
+        try { db.exec('ROLLBACK'); } catch {}
+        throw err;
+      }
+    },
+
+    getRuntimeState(userId) {
+      return db.prepare(`
+        SELECT product_id AS productId, price, available, eligible, seller, delivery, freight,
+               error, observation, last_checked_at AS lastCheckedAt, reported_by_pc_id AS reportedByPcId, updated_at AS updatedAt
+        FROM product_runtime_state
+        WHERE user_id = ?
+      `).all(userId).map(row => ({
+        ...row,
+        available: row.available === null ? null : Boolean(row.available),
+        eligible: row.eligible === null ? null : Boolean(row.eligible),
+      }));
+    },
+
+    // --- Lock Atômico de Compra Multi-PC (Purchase Claim) ---
+
+    claimPurchase(userId, { productId, pcId, leaseSeconds = 180, cooldownSeconds = 300, details = {} }) {
+      const safeProductId = String(productId ?? '').trim().slice(0, 100);
+      const safePcId = String(pcId ?? '').trim().slice(0, 100);
+      if (!safeProductId || !safePcId) throw new Error('productId e pcId são obrigatórios.');
+      const nowMs = Date.now();
+      const nowStr = new Date(nowMs).toISOString();
+      const leaseExpiresAt = new Date(nowMs + Math.max(10, Math.min(600, leaseSeconds)) * 1000).toISOString();
+      const cooldownCutoff = new Date(nowMs - Math.max(0, cooldownSeconds) * 1000).toISOString();
+
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        // Expira leases antigos que não foram finalizados
+        db.prepare(`
+          UPDATE purchase_claims
+          SET status = 'failed', finished_at = ?
+          WHERE user_id = ? AND product_id = ? AND status = 'in_progress' AND lease_expires_at < ?
+        `).run(nowStr, userId, safeProductId, nowStr);
+
+        const active = db.prepare(`
+          SELECT claim_id AS claimId, pc_id AS pcId, lease_expires_at AS leaseExpiresAt
+          FROM purchase_claims
+          WHERE user_id = ? AND product_id = ? AND status = 'in_progress'
+          ORDER BY created_at DESC LIMIT 1
+        `).get(userId, safeProductId);
+
+        if (active) {
+          db.exec('ROLLBACK');
+          return {
+            granted: false,
+            reason: 'in_progress',
+            claimId: active.claimId,
+            ownerPcId: active.pcId,
+            leaseExpiresAt: active.leaseExpiresAt,
+          };
+        }
+
+        if (cooldownSeconds > 0) {
+          const recent = db.prepare(`
+            SELECT claim_id AS claimId, pc_id AS pcId, status, finished_at AS finishedAt
+            FROM purchase_claims
+            WHERE user_id = ? AND product_id = ? AND status IN ('completed', 'pix_pending')
+              AND COALESCE(finished_at, created_at) >= ?
+            ORDER BY created_at DESC LIMIT 1
+          `).get(userId, safeProductId, cooldownCutoff);
+
+          if (recent) {
+            db.exec('ROLLBACK');
+            return {
+              granted: false,
+              reason: 'cooldown',
+              claimId: recent.claimId,
+              ownerPcId: recent.pcId,
+              status: recent.status,
+              finishedAt: recent.finishedAt,
+            };
+          }
+        }
+
+        const claimId = randomUUID();
+        const detailsJson = JSON.stringify(details && typeof details === 'object' ? details : {});
+        db.prepare(`
+          INSERT INTO purchase_claims (claim_id, user_id, product_id, pc_id, status, details_json, created_at, lease_expires_at, finished_at)
+          VALUES (?, ?, ?, ?, 'in_progress', ?, ?, ?, NULL)
+        `).run(claimId, userId, safeProductId, safePcId, detailsJson, nowStr, leaseExpiresAt);
+        db.exec('COMMIT');
+        return {
+          granted: true,
+          claimId,
+          productId: safeProductId,
+          pcId: safePcId,
+          leaseExpiresAt,
+          createdAt: nowStr,
+        };
+      } catch (err) {
+        try { db.exec('ROLLBACK'); } catch {}
+        throw err;
+      }
+    },
+
+    completePurchaseClaim(userId, claimId, pcId, { status, details = {} }) {
+      if (!['completed', 'pix_pending', 'failed'].includes(status)) {
+        throw new Error('Status inválido (use completed, pix_pending ou failed).');
+      }
+      const row = db.prepare(`
+        SELECT claim_id AS claimId, product_id AS productId, pc_id AS pcId, details_json AS detailsJson
+        FROM purchase_claims
+        WHERE user_id = ? AND claim_id = ?
+      `).get(userId, String(claimId ?? ''));
+      if (!row) return { ok: false, code: 'NOT_FOUND', error: 'Claim de compra não encontrado.' };
+      if (pcId && row.pcId !== pcId) {
+        return { ok: false, code: 'FORBIDDEN', error: 'Apenas o PC dono do claim pode finalizá-lo.' };
+      }
+      let prevDetails = {};
+      try { prevDetails = JSON.parse(row.detailsJson); } catch {}
+      const mergedDetails = { ...prevDetails, ...(details && typeof details === 'object' ? details : {}) };
+      const now = nowIso();
+      db.prepare(`
+        UPDATE purchase_claims
+        SET status = ?, details_json = ?, finished_at = ?
+        WHERE claim_id = ?
+      `).run(status, JSON.stringify(mergedDetails), now, row.claimId);
+      return {
+        ok: true,
+        claim: {
+          claimId: row.claimId,
+          productId: row.productId,
+          pcId: row.pcId,
+          status,
+          details: mergedDetails,
+          finishedAt: now,
+        },
+      };
+    },
+
+    listPurchaseClaims(userId, { limit = 50 } = {}) {
+      const safeLimit = Math.max(1, Math.min(200, Number(limit) || 50));
+      return db.prepare(`
+        SELECT claim_id AS claimId, product_id AS productId, pc_id AS pcId, status,
+               details_json AS detailsJson, created_at AS createdAt, lease_expires_at AS leaseExpiresAt, finished_at AS finishedAt
+        FROM purchase_claims
+        WHERE user_id = ?
+        ORDER BY created_at DESC
+        LIMIT ?
+      `).all(userId, safeLimit).map(row => {
+        let details = {};
+        try { details = JSON.parse(row.detailsJson); } catch {}
+        return {
+          claimId: row.claimId,
+          productId: row.productId,
+          pcId: row.pcId,
+          status: row.status,
+          details,
+          createdAt: row.createdAt,
+          leaseExpiresAt: row.leaseExpiresAt,
+          finishedAt: row.finishedAt,
+        };
+      });
+    },
+
+    // --- Eventos de Notificação e Deduplicação ---
+
+    recordNotificationEvent(userId, { productId = null, eventType, dedupeKey, payload = {}, dedupeWindowSeconds = 60 }) {
+      const safeType = String(eventType ?? '').trim().slice(0, 80);
+      if (!safeType) throw new Error('eventType é obrigatório.');
+      const safeKey = String(dedupeKey ?? `${safeType}:${productId ?? 'global'}`).trim().slice(0, 200);
+      const nowMs = Date.now();
+      const nowStr = new Date(nowMs).toISOString();
+      const cutoffStr = new Date(nowMs - Math.max(0, dedupeWindowSeconds) * 1000).toISOString();
+
+      if (dedupeWindowSeconds > 0) {
+        const dup = db.prepare(`
+          SELECT event_id AS eventId, created_at AS createdAt
+          FROM notification_events
+          WHERE user_id = ? AND dedupe_key = ? AND created_at >= ?
+          ORDER BY created_at DESC LIMIT 1
+        `).get(userId, safeKey, cutoffStr);
+        if (dup) {
+          return { deduplicated: true, eventId: dup.eventId };
+        }
+      }
+
+      const eventId = randomUUID();
+      const payloadJson = JSON.stringify(payload && typeof payload === 'object' ? payload : {});
+      db.prepare(`
+        INSERT INTO notification_events (event_id, user_id, product_id, event_type, dedupe_key, payload_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `).run(eventId, userId, productId ? String(productId).slice(0, 100) : null, safeType, safeKey, payloadJson, nowStr);
+
+      // Mantém histórico enxuto por usuário (últimos 500 eventos)
+      db.prepare(`
+        DELETE FROM notification_events
+        WHERE user_id = ? AND event_id NOT IN (
+          SELECT event_id FROM notification_events
+          WHERE user_id = ?
+          ORDER BY created_at DESC
+          LIMIT 500
+        )
+      `).run(userId, userId);
+
+      return {
+        deduplicated: false,
+        event: {
+          eventId,
+          productId: productId ?? null,
+          eventType: safeType,
+          dedupeKey: safeKey,
+          payload,
+          createdAt: nowStr,
+        },
+      };
+    },
+
+    listNotificationEvents(userId, { limit = 50 } = {}) {
+      const safeLimit = Math.max(1, Math.min(200, Number(limit) || 50));
+      return db.prepare(`
+        SELECT event_id AS eventId, product_id AS productId, event_type AS eventType,
+               dedupe_key AS dedupeKey, payload_json AS payloadJson, created_at AS createdAt
+        FROM notification_events
+        WHERE user_id = ?
+        ORDER BY created_at DESC
+        LIMIT ?
+      `).all(userId, safeLimit).map(row => {
+        let payload = {};
+        try { payload = JSON.parse(row.payloadJson); } catch {}
+        return {
+          eventId: row.eventId,
+          productId: row.productId,
+          eventType: row.eventType,
+          dedupeKey: row.dedupeKey,
+          payload,
+          createdAt: row.createdAt,
+        };
+      });
     },
   };
 }
