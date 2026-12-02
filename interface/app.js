@@ -242,6 +242,7 @@ document.querySelectorAll('dialog').forEach(d=>d.addEventListener('click',e=>{if
 }));
 $('nav-products').addEventListener('click',()=>{currentStore='all';$('search').value='';setTabs();render();setView('products');});
 $('brand-home')?.addEventListener('click',e=>{e.preventDefault();setView('products');});
+$('nav-devices')?.addEventListener('click',()=>{setView('devices');});
 $('nav-admin')?.addEventListener('click',()=>{setView('admin');});
 $('nav-browser-tests')?.addEventListener('click',()=>{setView('browser-tests');});
 ['add-top','empty-add'].forEach(id=>$(id).addEventListener('click',openProductDialog));
@@ -325,7 +326,7 @@ function selectSettingsTab(selected){
     tab.tabIndex=active?0:-1;
   }
   $('settings-dialog').querySelector('.dialog-body').scrollTop=0;
-  if(selected.id==='settings-tab-devices')void loadPairedDevices();
+  if(selected.id==='settings-tab-general')void loadPairedDevices();
 }
 
 let qrCountdownTimer=null;
@@ -387,7 +388,7 @@ function renderPairedDevicesList(devices){
       btn.disabled=true;
       $('devices-error').textContent='';
       try {
-        const res=await api(`/api/devices/${encodeURIComponent(dev.deviceId)}`,{method:'DELETE',body:{}});
+        const res=await api(`/api/devices/${encodeURIComponent(dev.deviceId)}`,'DELETE',{});
         renderPairedDevicesList(res.devices??[]);
       }catch(err){
         $('devices-error').textContent=err.message;
@@ -427,19 +428,19 @@ async function loadPairedDevices(){
 }
 $('refresh-devices-btn')?.addEventListener('click',()=>{void loadPairedDevices();});
 $('save-interval-btn')?.addEventListener('click',async()=>{
-  const errEl=$('devices-error');
-  errEl.textContent='';
+  const errEl=$('general-settings-error')||$('devices-error');
+  if(errEl)errEl.textContent='';
   const val=Number($('monitoring-interval-input').value);
   if(!Number.isInteger(val)||val<15||val>120){
-    errEl.textContent='Informe um intervalo inteiro entre 15 e 120 segundos.';
+    if(errEl)errEl.textContent='Informe um intervalo inteiro entre 15 e 120 segundos.';
     return;
   }
   try {
-    const res=await api('/api/monitoring/interval',{method:'POST',body:{intervalSeconds:val}});
+    const res=await api('/api/monitoring/interval','POST',{intervalSeconds:val});
     renderMonitoringScheduleSummary(res.schedule,null);
     announce(`Intervalo de monitoramento atualizado para ${val} segundos.`);
   }catch(err){
-    errEl.textContent=err.message;
+    if(errEl)errEl.textContent=err.message;
   }
 });
 $('generate-qr-btn')?.addEventListener('click',async()=>{
@@ -447,7 +448,7 @@ $('generate-qr-btn')?.addEventListener('click',async()=>{
   errEl.textContent='';
   clearQrCountdown();
   try {
-    const res=await api('/api/devices/pairing-token',{method:'POST',body:{}});
+    const res=await api('/api/devices/pairing-token','POST',{});
     renderQrMatrix(res.qrMatrix);
     $('qr-box').hidden=false;
     const expiresMs=Date.parse(res.expiresAt);
@@ -465,11 +466,6 @@ $('generate-qr-btn')?.addEventListener('click',async()=>{
   }catch(err){
     errEl.textContent=err.message;
   }
-});
-$('settings-dialog')?.addEventListener('close',()=>{
-  clearQrCountdown();
-  const qrBox=$('qr-box');
-  if(qrBox)qrBox.hidden=true;
 });
 document.querySelectorAll('.settings-tabs').forEach(tablist=>{
   const tabs=[...tablist.children];
@@ -665,27 +661,41 @@ function syncAdminControls() {
 
 function setView(view) {
   const allowedAdmin = canAccessAdmin(state?.auth);
-  const next = (view === 'admin' || view === 'browser-tests') && allowedAdmin ? view : 'products';
+  const next = view === 'devices'
+    ? 'devices'
+    : (view === 'admin' || view === 'browser-tests') && allowedAdmin ? view : 'products';
   const changed = activeView !== next;
   activeView = next;
   const productsView = $('products-view');
+  const devicesView = $('devices-view');
   const adminView = $('admin-view');
   const btView = $('browser-tests-view');
   if (productsView) productsView.hidden = next !== 'products';
+  if (devicesView) devicesView.hidden = next !== 'devices';
   if (adminView) adminView.hidden = next !== 'admin';
   if (btView) btView.hidden = next !== 'browser-tests';
   $('nav-products')?.classList.toggle('active', next === 'products');
+  $('nav-devices')?.classList.toggle('active', next === 'devices');
   $('nav-admin')?.classList.toggle('active', next === 'admin');
   $('nav-browser-tests')?.classList.toggle('active', next === 'browser-tests');
   const breadcrumb = $('breadcrumb-current');
   if (breadcrumb) {
-    breadcrumb.textContent = next === 'admin'
-      ? 'Administração'
-      : next === 'browser-tests'
-        ? 'Testes do navegador'
-        : 'Produtos';
+    breadcrumb.textContent = next === 'devices'
+      ? 'Conectar dispositivos'
+      : next === 'admin'
+        ? 'Administração'
+        : next === 'browser-tests'
+          ? 'Testes do navegador'
+          : 'Produtos';
   }
   window.scrollTo({ top: 0, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
+  if (next === 'devices') {
+    void loadPairedDevices();
+  } else {
+    clearQrCountdown();
+    const qrBox = $('qr-box');
+    if (qrBox) qrBox.hidden = true;
+  }
   if (next === 'admin') {
     syncAdminControls();
     if (changed || !adminEntries.length) {

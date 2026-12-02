@@ -17,6 +17,7 @@
     <nav aria-label="Navegação principal">
       <button class="nav-item active" id="nav-products"><span data-icon="grid"></span>Produtos <span class="nav-count" id="nav-count">0</span></button>
       <button class="nav-item" id="nav-settings"><span data-icon="settings"></span>Configurações</button>
+      <button class="nav-item" id="nav-devices"><span data-icon="radar"></span>Conectar dispositivos</button>
       <button class="nav-item" id="nav-admin" hidden><span data-icon="shield"></span>Administração</button>
       <button class="nav-item" id="nav-browser-tests" hidden><span data-icon="flask"></span>Testes do navegador</button>
     </nav>
@@ -90,6 +91,44 @@
           <div class="list-footer"><span id="list-summary">Carregando…</span><span id="storage-sync-note"><span class="status-dot"></span> Salvo localmente</span></div>
         </section>
       </div>
+      <section id="devices-view" class="admin-view" aria-labelledby="devices-view-title" hidden>
+        <div class="page-heading">
+          <div>
+            <h1 id="devices-view-title">Conectar dispositivos</h1>
+            <p>Pareie o aplicativo Vigia Android via QR Code e gerencie os celulares conectados à sua conta.</p>
+          </div>
+          <button type="button" class="button secondary" id="refresh-devices-btn"><span data-icon="refresh"></span>Atualizar lista</button>
+        </div>
+        <div class="admin-layout">
+          <section class="admin-card" aria-labelledby="devices-qr-heading">
+            <div class="admin-card-header">
+              <div>
+                <h2 id="devices-qr-heading">Parear aplicativo Android</h2>
+                <p>No app Vigia Android, entre com a <strong>mesma conta Google</strong> deste computador e toque em <strong>Ler QR Code</strong>.</p>
+              </div>
+            </div>
+            <div class="devices-actions">
+              <button type="button" id="generate-qr-btn" class="button primary">Gerar QR Code</button>
+            </div>
+            <div id="qr-box" class="qr-box" hidden>
+              <svg id="qr-svg" class="qr-svg" viewBox="0 0 29 29" role="img" aria-label="QR Code para conectar celular Android"></svg>
+              <p id="qr-expiry" class="devices-meta"></p>
+            </div>
+            <p id="devices-error" class="form-error" role="alert"></p>
+          </section>
+          <section class="admin-card" aria-labelledby="devices-list-heading">
+            <div class="admin-card-header">
+              <div>
+                <h2 id="devices-list-heading">Dispositivos conectados</h2>
+                <p>Revogar um celular encerra imediatamente a sessão e os alertas push naquele aparelho.</p>
+              </div>
+            </div>
+            <div id="paired-devices-list" class="paired-devices-list">
+              <p class="devices-meta">Nenhum celular conectado ainda.</p>
+            </div>
+          </section>
+        </div>
+      </section>
       <section id="admin-view" class="admin-view" aria-labelledby="admin-view-title" hidden>
         <div class="page-heading">
           <div>
@@ -239,7 +278,7 @@
     <div class="settings-tabs settings-platforms" role="tablist" aria-label="Plataformas">
       <button type="button" id="settings-tab-amazon" role="tab" aria-selected="true" aria-controls="settings-amazon" class="settings-tab active">Amazon</button>
       <button type="button" id="settings-tab-ml" role="tab" aria-selected="false" aria-controls="settings-ml" class="settings-tab" tabindex="-1">Mercado Livre</button>
-      <button type="button" id="settings-tab-devices" role="tab" aria-selected="false" aria-controls="settings-devices" class="settings-tab" tabindex="-1">Conectar dispositivos</button>
+      <button type="button" id="settings-tab-general" role="tab" aria-selected="false" aria-controls="settings-general" class="settings-tab" tabindex="-1">Geral</button>
     </div>
     <div class="dialog-body">
       <section id="settings-amazon" role="tabpanel" aria-labelledby="settings-tab-amazon">
@@ -286,7 +325,7 @@
           <div class="availability-rule purchase-settings"><h3>Frete</h3><label class="rule-checkbox"><input id="purchase-free-shipping" type="checkbox">Exigir frete grátis no carrinho e confirmar novamente no checkout</label><label class="field">Teto de frete por pedido (R$)<input id="purchase-max-shipping" type="text" inputmode="decimal" maxlength="15" placeholder="Sem teto"><small>Zero exige frete total zero. Em branco, não há teto adicional.</small></label><label class="rule-checkbox"><input id="purchase-include-shipping" type="checkbox">Incluir o frete no preço limite por unidade</label><p>Frete compartilhado é rateado proporcionalmente ao subtotal dos produtos. Quantidades menores podem alterar o preço e o frete, que serão conferidos novamente.</p></div>
         </section>
       </section>
-      <section id="settings-devices" role="tabpanel" aria-labelledby="settings-tab-devices" hidden>
+      <section id="settings-general" role="tabpanel" aria-labelledby="settings-tab-general" hidden>
         <div class="settings-section">
           <div class="availability-rule devices-interval-box">
             <h3>Intervalo de monitoramento e Multi-PC</h3>
@@ -298,25 +337,7 @@
               <button type="button" id="save-interval-btn" class="button secondary">Aplicar intervalo</button>
             </div>
             <small id="monitoring-effective-note" class="devices-meta"></small>
-          </div>
-          <div class="availability-rule devices-qr-section">
-            <h3>Parear aplicativo Android</h3>
-            <p>No app Vigia Android, entre com a <strong>mesma conta Google</strong> deste computador e toque em <strong>Ler QR Code</strong>.</p>
-            <div class="devices-actions">
-              <button type="button" id="generate-qr-btn" class="button primary">Gerar QR Code</button>
-              <button type="button" id="refresh-devices-btn" class="button secondary">Atualizar lista</button>
-            </div>
-            <div id="qr-box" class="qr-box" hidden>
-              <svg id="qr-svg" class="qr-svg" viewBox="0 0 29 29" role="img" aria-label="QR Code para conectar celular Android"></svg>
-              <p id="qr-expiry" class="devices-meta"></p>
-            </div>
-            <p id="devices-error" class="form-error" role="alert"></p>
-          </div>
-          <div class="availability-rule">
-            <h3>Dispositivos Android conectados</h3>
-            <div id="paired-devices-list" class="paired-devices-list">
-              <p class="devices-meta">Nenhum celular conectado ainda.</p>
-            </div>
+            <p id="general-settings-error" class="form-error" role="alert"></p>
           </div>
         </div>
       </section>

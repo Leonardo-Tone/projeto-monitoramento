@@ -136,7 +136,7 @@ fun QrPairingScreen(
 
             Spacer(Modifier.height(14.dp))
             Text(
-                text = "1. No Vigia do computador, abra Configurações → Conectar dispositivos.\n2. Clique em Gerar QR Code.\n3. Toque no botão abaixo e aponte a câmera.",
+                text = "1. No Vigia do computador, clique em Conectar dispositivos no menu lateral.\n2. Clique em Gerar QR Code.\n3. Toque no botão abaixo e aponte a câmera.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = colors.secondary,
             )
