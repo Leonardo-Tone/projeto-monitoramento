@@ -49,7 +49,7 @@ export class AutoUpdater {
     this.desktopMode = Boolean(desktopMode);
     this.platform = platform;
     this.shouldDeferRestart = shouldDeferRestart;
-    this.status = 'idle'; // idle | checking | downloading | ready | installing | restarting | up_to_date | error
+    this.status = 'idle'; // idle | checking | available | downloading | ready | installing | restarting | up_to_date | error
     this.availableVersion = null;
     this.notes = '';
     this.error = null;
@@ -80,6 +80,32 @@ export class AutoUpdater {
       downloadedBytes: this.downloadedBytes,
       totalBytes: this.totalBytes,
     };
+  }
+
+  async checkForUpdate() {
+    if (!this.authClient?.authenticated || this.authClient.offlineMode) return false;
+    if (this.inFlight || ['downloading', 'ready', 'installing', 'restarting'].includes(this.status)) return false;
+    const current = await this.resolveCurrentVersion();
+    let manifest;
+    try {
+      manifest = await this.authClient.fetchLatestUpdate();
+    } catch {
+      return false;
+    }
+    if (!manifest?.available || !manifest.version || compareSemver(manifest.version, current) <= 0) {
+      if (this.status !== 'available') this.status = 'up_to_date';
+      return false;
+    }
+    const safeFilename = basename(String(manifest.filename ?? ''));
+    const isExe = safeFilename.endsWith('.exe');
+    const isTarGz = safeFilename.endsWith('.tar.gz');
+    if (!safeFilename || safeFilename !== manifest.filename || (!isExe && !isTarGz)) return false;
+    if (this.desktopMode && (!isExe || this.platform !== 'win32')) return false;
+    if (!this.desktopMode && !isTarGz) return false;
+    this.availableVersion = manifest.version;
+    this.notes = manifest.notes || '';
+    this.status = 'available';
+    return true;
   }
 
   async checkAndApply() {

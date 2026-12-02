@@ -54,6 +54,12 @@ export class MonitoringService {
 
   setMonitoringSchedule(schedule) {
     this.monitoringSchedule=schedule&&typeof schedule==='object'?schedule:null;
+    const sec=this.getIntervalSeconds();
+    for(const store of ['amazon','ml']){
+      if(this.shops[store]?.status==='running'&&/^Monitoramento ativo · atualizações a cada \d+ s$/.test(this.shops[store].message??'')){
+        this.shops[store]={...this.shops[store],message:`Monitoramento ativo · atualizações a cada ${sec} s`};
+      }
+    }
   }
 
   getIntervalSeconds() {

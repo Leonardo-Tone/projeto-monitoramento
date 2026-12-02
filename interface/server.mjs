@@ -362,11 +362,13 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
       void updater.checkAndApply();
     }
     let heartbeatRunning=false;
+    let heartbeatTicks=0;
     if(authClient.enabled&&heartbeatIntervalMs>0){
       heartbeatTimer=setInterval(async()=>{
         if(heartbeatRunning||!authClient.authenticated)return;
         heartbeatRunning=true;
         try {
+          heartbeatTicks++;
           const hadPendingSync=authClient.pendingSync;
           const user=await authClient.verifySession().catch(()=>null);
           if(!user||authClient.offlineMode||!authClient.authenticated)return;
@@ -379,6 +381,9 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
             await syncToVps();
           }
           await sendPcHeartbeatNow();
+          if(heartbeatTicks%5===0){
+            void updater.checkForUpdate().catch(()=>{});
+          }
           const remote=await authClient.pullUserData().catch(()=>null);
           if(remote?.exists&&(remote.updatedAt!==lastAppliedRemoteUpdatedAt||remote.version!==lastAppliedRemoteVersion)&&!service.purchases.state().busy){
             await applyRemoteSafely(remote);
@@ -633,7 +638,21 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
           }catch(error){return json(error.status??400,{error:error.message});}
         }
         if(req.method==='POST'&&url.pathname==='/api/updates/apply'){
-          await updater.applyReadyUpdate();
+          if(service.purchases.state().busy){
+            return json(409,{error:'Aguarde a compra em andamento antes de atualizar o Vigia.'});
+          }
+          if(service.state().running){
+            if(authClient.authenticated&&!authClient.offlineMode){
+              const schedule=await authClient.setMonitoringControl({action:'stop',pcId}).catch(()=>null);
+              if(schedule){service.setMonitoringSchedule(schedule);lastAppliedScheduleKey=scheduleKey(schedule);}
+            }
+            await service.stop();
+          }
+          if(updater.status==='ready'){
+            await updater.applyReadyUpdate();
+          } else {
+            void updater.checkAndApply();
+          }
           return json(200,{...sanitizedState(),auth:authClient.state(origin),update:updater.state(),apiVersion});
         }
         const operation=async()=>{
@@ -666,11 +685,13 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
             service.start({pcId});
           }
           else if(req.method==='POST'&&url.pathname==='/api/monitor/stop'){
-            await service.stop();
-            if(authClient.authenticated&&!authClient.offlineMode){
-              const schedule=await authClient.setMonitoringControl({action:'stop',pcId}).catch(()=>null);
-              if(schedule){service.setMonitoringSchedule(schedule);lastAppliedScheduleKey=scheduleKey(schedule);}
-            }
+            const vpsStopPromise=(authClient.authenticated&&!authClient.offlineMode)
+              ?authClient.setMonitoringControl({action:'stop',pcId}).then(schedule=>{
+                if(schedule){service.setMonitoringSchedule(schedule);lastAppliedScheduleKey=scheduleKey(schedule);}
+                return schedule;
+              }).catch(()=>null)
+              :Promise.resolve(null);
+            await Promise.all([service.stop(),vpsStopPromise]);
           }
           else if(req.method==='POST'&&url.pathname==='/api/notifications/test')await service.notify({id:randomBytes(16).toString('hex'),title:'Vigia · teste de notificação',message:'Os alertas de disponibilidade e Pix aparecem nas notificações do Windows.'});
           else if(req.method==='POST'&&/^\/api\/purchases\/[^/]+\/resolve$/.test(url.pathname)){await service.purchases.resolve(safeDecodeParam(url.pathname.split('/')[3]));shouldSync=true;void historyTracker?.syncFromRegistry(service.registry);}

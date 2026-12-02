@@ -839,20 +839,31 @@ function updateAuth() {
     }
   }
 
-  if (banner && bannerText) {
-    if (upd && upd.status === 'ready') {
-      banner.hidden = false;
+  const topbarUpdateBtn = $('topbar-update-btn');
+  const topbarUpdateLabel = $('topbar-update-label');
+  if (topbarUpdateBtn) {
+    const showTopbarUpdate = Boolean(upd && ['available', 'ready'].includes(upd.status));
+    topbarUpdateBtn.hidden = !showTopbarUpdate;
+    if (showTopbarUpdate) {
       const ver = upd.availableVersion ? ` v${upd.availableVersion}` : '';
-      if (spinner) spinner.hidden = true;
-      if (applyBtn) {
-        applyBtn.hidden = false;
-        applyBtn.disabled = busy || Boolean(state?.purchases?.busy);
+      const purchaseBusy = Boolean(state?.purchases?.busy);
+      topbarUpdateBtn.disabled = busy || purchaseBusy;
+      topbarUpdateBtn.title = purchaseBusy
+        ? 'Aguarde a compra em andamento antes de atualizar'
+        : upd.status === 'ready'
+          ? `Atualização${ver} pronta · clique para reiniciar e instalar`
+          : `Nova atualização${ver} disponível · clique para baixar e instalar`;
+      if (topbarUpdateLabel) {
+        topbarUpdateLabel.textContent = upd.status === 'ready'
+          ? `Reiniciar p/ atualizar${ver}`
+          : `Atualizar${ver}`;
       }
-      bannerText.textContent = `Atualização${ver} pronta · aguarde a compra ou clique para reiniciar`;
-    } else {
-      banner.hidden = true;
-      if (applyBtn) applyBtn.hidden = true;
     }
+  }
+
+  if (banner && bannerText) {
+    banner.hidden = true;
+    if (applyBtn) applyBtn.hidden = true;
   }
 
   const syncNote = $('storage-sync-note');
@@ -1024,7 +1035,7 @@ $('auth-logout')?.addEventListener('click', () => {
   $('logout-dialog')?.showModal();
 });
 
-$('update-apply-btn')?.addEventListener('click', async () => {
+async function triggerPendingUpdate() {
   if (state?.purchases?.busy) {
     toast('Aguarde a conclusão da compra em andamento antes de atualizar.');
     return;
@@ -1032,10 +1043,14 @@ $('update-apply-btn')?.addEventListener('click', async () => {
   try {
     if (monitoring) await action('monitor/stop');
     await action('updates/apply', 'POST', {});
+    void refresh();
   } catch (err) {
     toast(err.message);
   }
-});
+}
+
+$('update-apply-btn')?.addEventListener('click', triggerPendingUpdate);
+$('topbar-update-btn')?.addEventListener('click', triggerPendingUpdate);
 
 $('confirm-logout')?.addEventListener('click', async () => {
   try {

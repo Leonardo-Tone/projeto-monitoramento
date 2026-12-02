@@ -349,7 +349,8 @@ export async function startML({projectRoot,dataDirectory,products,signal,onResul
       if(signal.aborted)return;
     }
     let next=Date.now();
-    onStatus('running',runningMessage);
+    let reportedIntervalSec=Math.round(resolveIntervalMs()/1000);
+    onStatus('running',`Monitoramento ativo · atualizações a cada ${reportedIntervalSec} s`);
     while(!signal.aborted){
       if(getProducts)products=await getProducts();
       let results;
@@ -430,6 +431,11 @@ export async function startML({projectRoot,dataDirectory,products,signal,onResul
       }
       onCycle(summarizeCycleOutcome(results.map(result=>({ok:result.ok,product:result.product,error:result.erro}))));
       const cycleIntervalMs=resolveIntervalMs();
+      const cycleIntervalSec=Math.round(cycleIntervalMs/1000);
+      if(cycleIntervalSec!==reportedIntervalSec){
+        reportedIntervalSec=cycleIntervalSec;
+        onStatus('running',`Monitoramento ativo · atualizações a cada ${cycleIntervalSec} s`);
+      }
       next+=cycleIntervalMs;
       if(next<Date.now()+500)next+=Math.ceil((Date.now()+500-next)/cycleIntervalMs)*cycleIntervalMs;
       await new Promise(resolve=>{const finish=()=>{clearTimeout(timer);signal.removeEventListener('abort',finish);resolve();};const timer=setTimeout(finish,Math.max(0,next-Date.now()));signal.addEventListener('abort',finish,{once:true});if(signal.aborted)finish();});
