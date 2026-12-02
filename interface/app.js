@@ -187,7 +187,8 @@ function updateMonitor(){
   $('monitor-title').textContent=serviceOutdated?'Serviço precisa ser reiniciado':!connected?'Serviço local desconectado':stopping?'Encerrando monitoramento':reconnecting?'Reconectando o monitoramento':starting?'Preparando os monitores':paused?'Monitoramento pausado durante a compra':monitoring?'Monitoramento em andamento':errors.length?'Monitoramento requer atenção':'Tudo pronto para começar';
   $('monitor-state').textContent=!connected?'Offline':stopping?'Parando':reconnecting?'Reconectando':starting?'Iniciando':paused?'Pausado':monitoring?'Ativo':errors.length?'Interrompido':'Parado';
   $('monitor-state').className='badge '+(monitoring?'available':errors.length?'unavailable':'neutral');
-  $('monitor-description').textContent=serviceOutdated?outdatedServiceMessage:!connected?'Reinicie o Vigia para reconectar ao serviço local.':'Amazon e Mercado Livre · atualizações a cada 15 segundos';
+  const currentIntervalSec=state?.monitoringSchedule?.intervalSeconds??state?.settings?.monitoring?.intervalSeconds??30;
+  $('monitor-description').textContent=serviceOutdated?outdatedServiceMessage:!connected?'Reinicie o Vigia para reconectar ao serviço local.':`Amazon e Mercado Livre · atualizações a cada ${currentIntervalSec} segundos`;
   $('monitor-toggle').innerHTML=svg(monitoring?'stop':'play')+`<span>${monitoring?'Parar monitoramento':'Iniciar monitoramento'}</span>`;
   $('monitor-toggle').setAttribute('aria-pressed',String(monitoring));
   $('shop-status').innerHTML=['amazon','ml'].map(s=>`<div class="shop-status ${shops[s]?.status==='error'?'shop-error':''}"><strong>${storeNames[s]}</strong><span>${escapeHtml(shops[s]?.message??'Serviço não conectado.')}</span></div>`).join('');

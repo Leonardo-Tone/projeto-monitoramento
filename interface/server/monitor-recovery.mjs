@@ -95,6 +95,7 @@ export function createMonitorRecovery({
   cycleTimeoutMs = 90_000,
   maxRecoveryAttempts = 3,
 }) {
+  const resolveRunningMessage = () => (typeof runningMessage === 'function' ? runningMessage() : runningMessage);
   let browser;
   let lastRestartAt = null;
   let consecutiveFailures = 0;
@@ -168,7 +169,7 @@ export function createMonitorRecovery({
           if (reconnecting) {
             reconnections++;
             report('RECOVERED');
-            onStatus('running', runningMessage);
+            onStatus('running', resolveRunningMessage());
           }
           return results;
         }
@@ -206,7 +207,7 @@ export function createMonitorRecovery({
         }
         if (reconnecting) {
           report('RETRY_EXHAUSTED', failure);
-          onStatus('running', runningMessage);
+          onStatus('running', resolveRunningMessage());
         }
         if (error) throw error;
         return results;

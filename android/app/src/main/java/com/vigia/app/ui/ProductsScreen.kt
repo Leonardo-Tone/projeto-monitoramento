@@ -328,17 +328,11 @@ fun ProductsScreen(
 
                     Spacer(Modifier.height(8.dp))
 
-                    // Filtros de loja + "Apenas disponíveis" (paridade com o desktop)
+                    // Filtro "Apenas disponíveis" acima dos filtros de plataforma
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.Start,
                     ) {
-                        val chipColors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = colors.ink,
-                            selectedLabelColor = colors.paper,
-                            containerColor = colors.paper,
-                            labelColor = colors.secondary,
-                        )
                         FilterChip(
                             selected = availableOnly,
                             onClick = { availableOnly = !availableOnly },
@@ -354,6 +348,19 @@ fun ProductsScreen(
                                 labelColor = colors.secondary,
                             ),
                             border = FilterChipDefaults.filterChipBorder(true, availableOnly, borderColor = colors.line),
+                        )
+                    }
+
+                    // Filtros de loja: Todas · Amazon · Mercado Livre
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    ) {
+                        val chipColors = FilterChipDefaults.filterChipColors(
+                            selectedContainerColor = colors.ink,
+                            selectedLabelColor = colors.paper,
+                            containerColor = colors.paper,
+                            labelColor = colors.secondary,
                         )
                         FilterChip(
                             selected = storeFilter == "all",

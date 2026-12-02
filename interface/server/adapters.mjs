@@ -67,7 +67,12 @@ export async function startAmazon({projectRoot,dataDirectory,products,signal,onR
   registerRecheck(product=>{recheckQueue.push(product);});
   // Interruptible waits preserve the core scheduler while making Stop responsive.
   const sleep=ms=>new Promise(resolve=>{if(signal.aborted)return resolve();const finish=()=>{clearTimeout(timer);signal.removeEventListener('abort',finish);resolve();};const timer=setTimeout(finish,ms);signal.addEventListener('abort',finish,{once:true});});
-  const runningMessage=`Monitoramento ativo · atualizações a cada ${safeIntervalSec} s`;
+  const resolveAmazonIntervalSec=()=>{
+    const raw=typeof getIntervalMs==='function'?Number(getIntervalMs()):safeIntervalSec*1000;
+    const sec=Number.isFinite(raw)&&raw>=10_000&&raw<=120_000?Math.round(raw/1000):safeIntervalSec;
+    return sec;
+  };
+  const runningMessage=()=>`Monitoramento ativo · atualizações a cada ${resolveAmazonIntervalSec()} s`;
   const clearAmazonPages=()=>{amazonPage=null;fetchImpl=null;};
   if(!consultar){
     onStatus('starting','Preparando o perfil Chrome de monitoramento Amazon…');
@@ -284,7 +289,7 @@ export async function startML({projectRoot,dataDirectory,products,signal,onResul
     return Math.max(15_000,Math.min(120_000,Math.round(raw||15_000)));
   };
   const safeInitialDelayMs=Math.max(0,Math.round(Number(initialDelayMs)||0));
-  const runningMessage=`Monitoramento ativo · atualizações a cada ${Math.round(resolveIntervalMs()/1000)} s`;
+  const runningMessage=()=>`Monitoramento ativo · atualizações a cada ${Math.round(resolveIntervalMs()/1000)} s`;
   const clearPages=()=>{productPage=null;catalogPage=null;};
   const transport=customTransport??monitoringRecovery({store:'ml',projectRoot,dataDirectory,signal,settings,products,onStatus,onDiagnostic,runningMessage,clearPages});
   // Fila de produtos que precisam de re-verificação instantânea.
