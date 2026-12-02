@@ -251,7 +251,7 @@ export async function mlResponse(product,response,parseMetadata=()=>({})) {
     shippingMode:identityOk?state.shippingMode:null,logisticType:identityOk?state.logisticType:null,
     reputationLevel:identityOk&&reputationLevels.includes(state.reputationLevel)?state.reputationLevel:null,
     powerSellerStatus:identityOk&&reputationMedals.includes(state.powerSellerStatus)?state.powerSellerStatus:null,
-    observation:availability,coverage:'ANUNCIO_SELECIONADO',...(identityOk?parseMetadata(response.html,'ml'):{})};
+    observation:availability,coverage:'ANUNCIO_SELECIONADO',...(availability!=='identity_mismatch'?parseMetadata(response.html,'ml'):{})};
 }
 
 export async function collectMLProducts({traditional,catalogs,productPage,catalogPage,signal,consult}) {

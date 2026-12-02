@@ -98,6 +98,24 @@ test('ML v3 parsing validates offer and seller, paused listings never trigger av
   assert.throws(()=>extrairEstado('<html>Login</html>'));
   assert.equal(classificar({id:'MLB1001',vendedorEsperado:'123'},{idPagina:'MLB1001',idOferta:'MLB9999',vendedor:123,hasStock:true}),'identity_mismatch');
 });
+test('ML unknown_identity on matching page still extracts metadata while identity_mismatch does not',async()=>{
+  const parseMetadata=createMetadataParser(projectRoot);
+  const metaTags='<meta property="og:image" content="https://http2.mlstatic.com/D_NQ_NP_123456-MLB123456_012026-O.webp"><h1 class="ui-pdp-title">Produto Catalogo ML</h1>';
+  const catalogProduct=productInput({store:'ml',name:'',url:'https://www.mercadolivre.com.br/produto/p/MLB2121809593?pdp_filters=item_id:MLB7847389158',target:100});
+  const catalogHtml=`${metaTags}<script id="__NORDIC_RENDERING_CTX__">_n.ctx.r = ${JSON.stringify({appProps:{pageProps:{initialState:{id:'MLB2121809593',no_active_item:true,track:{melidata_event:{event_data:{}}}}}}})};</script>`;
+  const unknown=await mlResponse(catalogProduct,{http:200,urlFinal:catalogProduct.url,html:catalogHtml},parseMetadata);
+  assert.equal(unknown.observation,'unknown_identity');
+  assert.equal(unknown.available,null);
+  assert.equal(unknown.price,null);
+  assert.equal(unknown.sellerId,null);
+  assert.equal(unknown.title,'Produto Catalogo ML');
+  assert.equal(unknown.imageUrl,'https://http2.mlstatic.com/D_NQ_NP_123456-MLB123456_012026-O.webp');
+  const mismatchHtml=`${metaTags}${html({seller_id:999})}`;
+  const mismatch=await mlResponse(productInput({...item(1,'ml'),expectedSellerId:'123'}),{http:200,urlFinal:item(1,'ml').url,html:mismatchHtml},parseMetadata);
+  assert.equal(mismatch.observation,'identity_mismatch');
+  assert.equal(mismatch.title,undefined);
+  assert.equal(mismatch.imageUrl,undefined);
+});
 test('ML stops on HTTP restrictions, account challenges, wrong origin and malformed HTML',async()=>{
   const p=productInput(item(1,'ml'));
   for(const response of [

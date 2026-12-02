@@ -454,7 +454,7 @@ $('save-interval-btn')?.addEventListener('click',async()=>{
   try {
     const res=await api('monitoring/interval','POST',{intervalSeconds:val});
     renderMonitoringScheduleSummary(res.schedule,null);
-    announce(`Intervalo de monitoramento atualizado para ${val} segundos.`);
+    toast(`Intervalo de monitoramento atualizado para ${val} segundos.`);
   }catch(err){
     if(errEl)errEl.textContent=err.message;
   }
@@ -644,6 +644,12 @@ function renderAvailabilityHistory(){
 }
 
 let waitingForUpdateReload = false;
+let fastUpdatePollTimer = null;
+
+function formatUpdateMegabytes(bytes) {
+  const mb = Math.max(0, Number(bytes) || 0) / (1024 * 1024);
+  return `${mb.toFixed(1).replace('.', ',')} MB`;
+}
 let activeView = 'products';
 let adminEntries = [];
 let adminBusy = false;
@@ -739,28 +745,110 @@ function updateAuth() {
   const bannerText = $('update-banner-text');
   const spinner = $('update-spinner');
   const applyBtn = $('update-apply-btn');
+  const overlay = $('update-overlay');
+  const overlayVersion = $('update-overlay-version');
+  const overlayTitle = $('update-overlay-title');
+  const overlaySubtitle = $('update-overlay-subtitle');
+  const progressStage = $('update-progress-stage');
+  const progressPercent = $('update-progress-percent');
+  const progressBar = $('update-progress-bar');
+  const progressFill = $('update-progress-fill');
+  const progressBytes = $('update-progress-bytes');
+  const overlayNotes = $('update-overlay-notes');
 
-  if (banner && bannerText) {
-    if (upd && ['downloading', 'ready', 'installing', 'restarting'].includes(upd.status)) {
-      banner.hidden = false;
-      const ver = upd.availableVersion ? ` v${upd.availableVersion}` : '';
-      const isReady = upd.status === 'ready';
-      if (spinner) spinner.hidden = isReady;
-      if (applyBtn) {
-        applyBtn.hidden = !isReady;
-        applyBtn.disabled = busy || Boolean(state?.purchases?.busy);
+  const overlayActive = Boolean(upd && ['downloading', 'installing', 'restarting'].includes(upd.status));
+  if (overlayActive && !fastUpdatePollTimer) {
+    fastUpdatePollTimer = setInterval(refresh, 500);
+  } else if (!overlayActive && fastUpdatePollTimer) {
+    clearInterval(fastUpdatePollTimer);
+    fastUpdatePollTimer = null;
+  }
+
+  if (overlay) {
+    if (overlayActive) {
+      overlay.hidden = false;
+      const ver = upd.availableVersion ? `v${upd.availableVersion}` : '';
+      if (overlayVersion) {
+        overlayVersion.hidden = !ver;
+        overlayVersion.textContent = ver;
       }
-      bannerText.textContent = upd.status === 'downloading'
-        ? `Baixando atualização${ver}…`
-        : isReady
-          ? `Atualização${ver} pronta · aguarde a compra ou clique para reiniciar`
+      const downloaded = Number(upd.downloadedBytes) || 0;
+      const total = Number(upd.totalBytes) || 0;
+      const hasProgress = upd.status === 'downloading' && total > 0;
+      const pct = upd.status === 'restarting'
+        ? 100
+        : hasProgress
+          ? Math.max(0, Math.min(100, Math.round((downloaded / total) * 100)))
+          : null;
+
+      if (overlayTitle) {
+        overlayTitle.textContent = upd.status === 'downloading'
+          ? 'Baixando atualização'
           : upd.status === 'installing'
-            ? `Instalando atualização${ver}…`
-            : `Atualização${ver} pronta · reiniciando Vigia…`;
+            ? 'Instalando atualização'
+            : 'Reiniciando o Vigia';
+      }
+      if (overlaySubtitle) {
+        overlaySubtitle.textContent = upd.status === 'downloading'
+          ? 'Baixando e validando a nova versão. Não feche o aplicativo.'
+          : upd.status === 'installing'
+            ? 'Aplicando os novos arquivos e preparando o instalador…'
+            : 'Atualização aplicada com sucesso. O Vigia será reaberto automaticamente.';
+      }
+      if (progressStage) {
+        progressStage.textContent = upd.status === 'downloading'
+          ? 'Baixando instalador…'
+          : upd.status === 'installing'
+            ? 'Verificando e instalando…'
+            : 'Concluído · reiniciando…';
+      }
+      if (progressPercent) {
+        progressPercent.textContent = pct !== null ? `${pct}%` : '';
+      }
+      if (progressFill) {
+        if (pct !== null) {
+          progressFill.classList.remove('indeterminate');
+          progressFill.style.width = `${pct}%`;
+        } else {
+          progressFill.classList.add('indeterminate');
+          progressFill.style.width = '';
+        }
+      }
+      if (progressBar) {
+        if (pct !== null) progressBar.setAttribute('aria-valuenow', String(pct));
+        else progressBar.removeAttribute('aria-valuenow');
+      }
+      if (progressBytes) {
+        progressBytes.textContent = upd.status === 'downloading' && total > 0
+          ? `${formatUpdateMegabytes(downloaded)} de ${formatUpdateMegabytes(total)}`
+          : upd.status === 'downloading' && downloaded > 0
+            ? `${formatUpdateMegabytes(downloaded)} baixados…`
+            : '';
+      }
+      if (overlayNotes) {
+        const notesText = String(upd.notes || '').trim();
+        overlayNotes.hidden = !notesText;
+        overlayNotes.textContent = notesText;
+      }
       if (upd.status === 'restarting' && !waitingForUpdateReload) {
         waitingForUpdateReload = true;
         setTimeout(() => location.reload(), 2500);
       }
+    } else {
+      overlay.hidden = true;
+    }
+  }
+
+  if (banner && bannerText) {
+    if (upd && upd.status === 'ready') {
+      banner.hidden = false;
+      const ver = upd.availableVersion ? ` v${upd.availableVersion}` : '';
+      if (spinner) spinner.hidden = true;
+      if (applyBtn) {
+        applyBtn.hidden = false;
+        applyBtn.disabled = busy || Boolean(state?.purchases?.busy);
+      }
+      bannerText.textContent = `Atualização${ver} pronta · aguarde a compra ou clique para reiniciar`;
     } else {
       banner.hidden = true;
       if (applyBtn) applyBtn.hidden = true;

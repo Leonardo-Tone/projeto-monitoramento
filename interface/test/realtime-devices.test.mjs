@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, mkdir, writeFile } from 'node:fs/promises';
+import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createVpsServer } from '../../vps-server/server.mjs';
@@ -262,6 +263,108 @@ test('End-to-end PC (interface) <-> VPS: QR pairing, device revocation, interval
     assert.equal(mobAfter.status, 401);
   } finally {
     await app.close();
+    await vps.close();
+    await rm(tmpData, { recursive: true, force: true });
+  }
+});
+
+test('PC reconciles remote Android start/stop via heartbeat even when SSE is unavailable', async () => {
+  const tmpData = await mkdtemp(join(tmpdir(), 'vigia-hb-fallback-'));
+  const vpsDbPath = join(tmpData, 'vps.db');
+  const pcDataDir = join(tmpData, 'pc-data');
+  await mkdir(pcDataDir, { recursive: true });
+
+  const vps = createVpsServer({ dbPath: ':memory:', adminEmails: ['fallback@example.com'], rateLimit: { enabled: false } });
+  await new Promise(resolve => vps.server.listen(0, '127.0.0.1', resolve));
+  const vpsUrl = `http://127.0.0.1:${vps.server.address().port}`;
+  let app = null;
+
+  try {
+    const owner = vps.db.upsertUser({
+      email: 'fallback@example.com',
+      googleSub: 'sub-fallback',
+      name: 'Fallback Owner',
+      picture: '',
+      role: 'user',
+    });
+    const pcSession = vps.db.createSession(owner.id, { deviceLabel: 'PC Fallback', deviceType: 'desktop' });
+    await writeFile(join(pcDataDir, 'auth-session.json'), JSON.stringify({
+      sessionToken: pcSession.token,
+      user: { id: owner.id, email: owner.email, name: owner.name, role: owner.role },
+      lastVerifiedAt: new Date().toISOString(),
+    }));
+
+    let started = false;
+    let stopped = false;
+    const adapters = {
+      amazon: async ({ signal, onStatus }) => {
+        started = true;
+        onStatus('running', 'Mock Amazon running');
+        await new Promise(resolve => {
+          if (signal.aborted) return resolve();
+          signal.addEventListener('abort', () => { stopped = true; resolve(); }, { once: true });
+        });
+      },
+      ml: async ({ signal }) => {
+        await new Promise(resolve => {
+          if (signal.aborted) return resolve();
+          signal.addEventListener('abort', resolve, { once: true });
+        });
+      },
+    };
+
+    app = await createApplication({
+      dataDirectory: pcDataDir,
+      vpsUrl,
+      adapters,
+      enableRealtimeSse: false,
+      heartbeatIntervalMs: 80,
+      notifier: async () => {},
+    });
+
+    app.server.listen(0, '127.0.0.1');
+    await once(app.server, 'listening');
+    const localUrl = `http://127.0.0.1:${app.server.address().port}`;
+    const state = await (await fetch(`${localUrl}/api/state`)).json();
+    const localHeaders = { 'Content-Type': 'application/json', 'X-Vigia-Token': state.token };
+
+    await fetch(`${localUrl}/api/products`, {
+      method: 'POST',
+      headers: localHeaders,
+      body: JSON.stringify({ store: 'amazon', name: 'Teste Fallback', url: 'https://www.amazon.com.br/dp/B000000088', target: 150 }),
+    });
+
+    const waitOnline = Date.now() + 2000;
+    while (vps.db.listPcs(owner.id).length === 0 && Date.now() < waitOnline) {
+      await new Promise(r => setTimeout(r, 20));
+    }
+
+    const pcHeaders = { Authorization: `Bearer ${pcSession.token}`, 'Content-Type': 'application/json' };
+    const startRes = await fetch(`${vpsUrl}/api/monitoring/control`, {
+      method: 'POST',
+      headers: pcHeaders,
+      body: JSON.stringify({ action: 'start' }),
+    });
+    assert.equal(startRes.status, 200);
+
+    const startDeadline = Date.now() + 2500;
+    while (!started && Date.now() < startDeadline) {
+      await new Promise(r => setTimeout(r, 25));
+    }
+    assert.equal(started, true, 'PC deveria iniciar via reconciliação do heartbeat sem SSE');
+
+    await fetch(`${vpsUrl}/api/monitoring/control`, {
+      method: 'POST',
+      headers: pcHeaders,
+      body: JSON.stringify({ action: 'stop' }),
+    });
+    const stopDeadline = Date.now() + 2500;
+    while (!stopped && Date.now() < stopDeadline) {
+      await new Promise(r => setTimeout(r, 25));
+    }
+    assert.equal(stopped, true, 'PC deveria parar via reconciliação do heartbeat sem SSE');
+  } finally {
+    if (app) await app.close();
     await vps.close();
     await rm(tmpData, { recursive: true, force: true });
   }

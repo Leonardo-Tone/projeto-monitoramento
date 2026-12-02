@@ -11,8 +11,9 @@ export function validarConfig(config) {
         throw new Error("schemaVersion não suportado: esperado 1");
     }
 
-    if (![10, 15, 20, 30, 60].includes(config.intervalSeconds)) {
-        throw new Error("intervalSeconds precisa ser 10, 15, 20, 30 ou 60");
+    if (!Number.isInteger(config.intervalSeconds) ||
+        config.intervalSeconds < 10 || config.intervalSeconds > 120) {
+        throw new Error("intervalSeconds deve ser um inteiro entre 10 e 120");
     }
 
     if (!Number.isInteger(config.maxConcurrency) ||

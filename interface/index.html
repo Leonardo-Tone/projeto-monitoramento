@@ -358,6 +358,35 @@
     <span id="update-banner-text">Atualizando o Vigia…</span>
     <button type="button" id="update-apply-btn" class="button primary update-apply-btn" hidden>Reiniciar para atualizar</button>
   </div>
+  <div id="update-overlay" class="update-overlay" role="dialog" aria-modal="true" aria-labelledby="update-overlay-title" hidden>
+    <div class="update-modal">
+      <div class="update-modal-top">
+        <div class="update-modal-brand">
+          <span class="brand-mark" data-icon="radar"></span>
+          <strong>vigia<span class="brand-dot">.</span></strong>
+        </div>
+        <span id="update-overlay-version" class="update-version-pill" hidden></span>
+      </div>
+      <div class="update-modal-head">
+        <span class="update-spinner update-modal-spinner" aria-hidden="true"></span>
+        <div>
+          <h2 id="update-overlay-title">Atualizando o Vigia…</h2>
+          <p id="update-overlay-subtitle" class="update-modal-subtitle">Aguarde enquanto baixamos e preparamos a nova versão.</p>
+        </div>
+      </div>
+      <div class="update-progress-box">
+        <div class="update-progress-row">
+          <span id="update-progress-stage">Baixando pacote…</span>
+          <strong id="update-progress-percent"></strong>
+        </div>
+        <div class="update-progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="update-progress-bar">
+          <div id="update-progress-fill" class="update-progress-fill indeterminate"></div>
+        </div>
+        <div id="update-progress-bytes" class="update-progress-bytes"></div>
+      </div>
+      <p id="update-overlay-notes" class="update-modal-notes" hidden></p>
+    </div>
+  </div>
   <div id="auth-gate" class="auth-gate" hidden>
     <div class="auth-gate-card">
       <div class="auth-gate-brand"><span class="brand-mark" data-icon="radar"></span><strong>vigia<span class="brand-dot">.</span></strong></div>

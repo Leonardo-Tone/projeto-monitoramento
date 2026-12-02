@@ -237,6 +237,20 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
         }
       } catch {}
     };
+    let lastAppliedScheduleKey=null;
+    const scheduleKey=s=>s&&typeof s==='object'?`${Boolean(s.running)}:${s.epochMs??0}:${s.updatedAt??''}`:null;
+    const applyMonitoringScheduleEvent=async(schedule)=>{
+      if(!schedule||typeof schedule!=='object')return;
+      service.setMonitoringSchedule(schedule);
+      const key=scheduleKey(schedule);
+      if(key&&key===lastAppliedScheduleKey)return;
+      lastAppliedScheduleKey=key;
+      if(schedule.running===true&&!service.state().running&&!service.purchases.state().busy&&service.registry.products.length>0){
+        try { service.start({pcId}); } catch(err) { console.error('[vigia] Falha ao iniciar monitoramento remoto:',err?.message??err); }
+      } else if(schedule.running===false&&service.state().running){
+        await service.stop().catch(()=>{});
+      }
+    };
     const sendPcHeartbeatNow=async()=>{
       if(!authClient.authenticated||authClient.offlineMode)return null;
       try {
@@ -249,7 +263,7 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
           }
         }
         const hb=await authClient.sendPcHeartbeat({pcId,name:defaultPcName(),appVersion:currentVersion??appVersion,profilesStatus,lastCycleAt});
-        if(hb?.schedule)service.setMonitoringSchedule(hb.schedule);
+        if(hb?.schedule)await applyMonitoringScheduleEvent(hb.schedule);
         for(const p of service.registry.products){
           if(p.lastCheckedAt||p.imageUrl||p.title)deltaBatcher?.queue(p);
         }
@@ -260,20 +274,13 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
         return null;
       }
     };
-    const applyMonitoringScheduleEvent=async(schedule)=>{
-      if(!schedule||typeof schedule!=='object')return;
-      service.setMonitoringSchedule(schedule);
-      if(schedule.running===true&&!service.state().running&&!service.purchases.state().busy&&service.registry.products.length>0){
-        try { service.start({pcId}); } catch {}
-      } else if(schedule.running===false&&service.state().running){
-        await service.stop().catch(()=>{});
-      }
-    };
     sseClient=new VpsSseClient({
       authClient,
       pcId,
       onEvent:(eventName,payload)=>{
-        if(eventName==='config_updated'){
+        if(eventName==='connected'){
+          void authClient.getMonitoringState().then(s=>applyMonitoringScheduleEvent(s)).catch(()=>{});
+        } else if(eventName==='config_updated'){
           if(!isServiceBusy()&&!registry.needsRemoteRecovery){
             void authClient.pullUserData().then(async remote=>{
               if(remote?.exists&&remote.updatedAt!==lastAppliedRemoteUpdatedAt&&!isServiceBusy()){
@@ -322,6 +329,7 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
           const hadPendingSync=authClient.pendingSync;
           const user=await authClient.verifySession().catch(()=>null);
           if(!user||authClient.offlineMode||!authClient.authenticated)return;
+          if(enableRealtimeSse&&sseClient&&!sseClient.running)sseClient.start();
           if(registry.needsRemoteRecovery){
             if(!isServiceBusy())await recoverRemoteRegistry().catch(()=>{});
             return;
@@ -613,7 +621,7 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
               }
               if(!authClient.offlineMode){
                 const schedule=await authClient.setMonitoringControl({action:'start',pcId}).catch(()=>null);
-                if(schedule)service.setMonitoringSchedule(schedule);
+                if(schedule){service.setMonitoringSchedule(schedule);lastAppliedScheduleKey=scheduleKey(schedule);}
               }
             }
             service.start({pcId});
@@ -622,7 +630,7 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
             await service.stop();
             if(authClient.authenticated&&!authClient.offlineMode){
               const schedule=await authClient.setMonitoringControl({action:'stop',pcId}).catch(()=>null);
-              if(schedule)service.setMonitoringSchedule(schedule);
+              if(schedule){service.setMonitoringSchedule(schedule);lastAppliedScheduleKey=scheduleKey(schedule);}
             }
           }
           else if(req.method==='POST'&&url.pathname==='/api/notifications/test')await service.notify({id:randomBytes(16).toString('hex'),title:'Vigia · teste de notificação',message:'Os alertas de disponibilidade e Pix aparecem nas notificações do Windows.'});

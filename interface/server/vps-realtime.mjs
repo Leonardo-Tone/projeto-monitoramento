@@ -139,13 +139,14 @@ export class RuntimeDeltaBatcher {
 }
 
 export class VpsSseClient {
-  constructor({ authClient, pcId, onEvent = () => {}, fetchImpl = null, initialReconnectMs = 1500, maxReconnectMs = 30_000 } = {}) {
+  constructor({ authClient, pcId, onEvent = () => {}, fetchImpl = null, initialReconnectMs = 1500, maxReconnectMs = 30_000, inactivityTimeoutMs = 70_000 } = {}) {
     this.authClient = authClient;
     this.pcId = pcId;
     this.onEvent = onEvent;
     this.fetchImpl = fetchImpl ?? authClient?.fetchImpl ?? fetch;
     this.initialReconnectMs = initialReconnectMs;
     this.maxReconnectMs = maxReconnectMs;
+    this.inactivityTimeoutMs = inactivityTimeoutMs;
     this.running = false;
     this.controller = null;
     this.reconnectTimer = null;
@@ -220,11 +221,23 @@ export class VpsSseClient {
     const reader = body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
+    let watchdog = null;
+    const armWatchdog = () => {
+      if (watchdog) clearTimeout(watchdog);
+      if (!(this.inactivityTimeoutMs > 0)) return;
+      watchdog = setTimeout(() => {
+        watchdog = null;
+        try { this.controller?.abort(); } catch {}
+      }, this.inactivityTimeoutMs);
+      watchdog.unref?.();
+    };
+    armWatchdog();
     try {
       while (this.running) {
         const { value, done } = await reader.read();
         if (done) break;
-        buffer += decoder.decode(value, { stream: true });
+        armWatchdog();
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
         let idx;
         while ((idx = buffer.indexOf('\n\n')) !== -1) {
           const rawBlock = buffer.slice(0, idx);
@@ -233,6 +246,7 @@ export class VpsSseClient {
         }
       }
     } finally {
+      if (watchdog) clearTimeout(watchdog);
       try { reader.releaseLock(); } catch {}
     }
   }

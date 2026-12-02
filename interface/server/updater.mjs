@@ -53,6 +53,8 @@ export class AutoUpdater {
     this.availableVersion = null;
     this.notes = '';
     this.error = null;
+    this.downloadedBytes = 0;
+    this.totalBytes = 0;
     this.inFlight = null;
     this.readyUpdate = null;
   }
@@ -75,6 +77,8 @@ export class AutoUpdater {
       availableVersion: this.availableVersion,
       notes: this.notes,
       error: this.error,
+      downloadedBytes: this.downloadedBytes,
+      totalBytes: this.totalBytes,
     };
   }
 
@@ -119,12 +123,19 @@ export class AutoUpdater {
 
       this.availableVersion = manifest.version;
       this.notes = manifest.notes || '';
+      this.downloadedBytes = 0;
+      this.totalBytes = 0;
       this.status = 'downloading';
 
       const tempDir = await mkdtemp(join(tmpdir(), 'vigia-update-'));
       let keepTempForInstaller = false;
       try {
-        const buffer = await this.authClient.downloadUpdate(safeFilename);
+        const buffer = await this.authClient.downloadUpdate(safeFilename, {
+          onProgress: ({ downloadedBytes, totalBytes }) => {
+            this.downloadedBytes = downloadedBytes;
+            this.totalBytes = totalBytes;
+          },
+        });
         const actualHash = createHash('sha256').update(buffer).digest('hex');
         if (actualHash !== String(manifest.sha256).toLowerCase()) {
           throw new Error('Verificação SHA-256 falhou. Atualização abortada por segurança.');

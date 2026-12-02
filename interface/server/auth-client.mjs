@@ -324,7 +324,7 @@ export class AuthClient {
     return this.request('/api/updates/latest');
   }
 
-  async downloadUpdate(filename) {
+  async downloadUpdate(filename, { onProgress = null } = {}) {
     if (!this.authenticated) throw new Error('Sessão não autenticada.');
     let res;
     try {
@@ -347,7 +347,35 @@ export class AuthClient {
       if (res.status >= 500) err.networkError = true;
       throw err;
     }
-    return Buffer.from(await res.arrayBuffer());
+    const contentLength = Number(res.headers?.get?.('content-length') ?? 0);
+    const totalBytes = Number.isFinite(contentLength) && contentLength > 0 ? contentLength : 0;
+    if (typeof onProgress === 'function' && res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      const chunks = [];
+      let downloadedBytes = 0;
+      onProgress({ downloadedBytes: 0, totalBytes });
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value?.byteLength) {
+            chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+            downloadedBytes += value.byteLength;
+            onProgress({ downloadedBytes, totalBytes });
+          }
+        }
+      } finally {
+        try { reader.releaseLock(); } catch {}
+      }
+      const result = Buffer.concat(chunks);
+      onProgress({ downloadedBytes: result.length, totalBytes: totalBytes || result.length });
+      return result;
+    }
+    const result = Buffer.from(await res.arrayBuffer());
+    if (typeof onProgress === 'function') {
+      onProgress({ downloadedBytes: result.length, totalBytes: totalBytes || result.length });
+    }
+    return result;
   }
 
   async adminListAllowlist() {
