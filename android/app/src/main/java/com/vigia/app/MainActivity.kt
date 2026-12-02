@@ -30,7 +30,6 @@ import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.ShoppingBag
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -58,12 +57,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.vigia.app.notifications.AlarmDispatcher
 import com.vigia.app.notifications.ExtremeAlarmService
-import com.vigia.app.ui.AvailabilityHistoryContent
+import com.vigia.app.ui.HistoryHubScreen
 import com.vigia.app.ui.LoginScreen
 import com.vigia.app.ui.ProductsScreen
 import com.vigia.app.ui.QrPairingScreen
 import com.vigia.app.ui.SettingsScreen
-import com.vigia.app.ui.StatusHistoryScreen
 import com.vigia.app.ui.VigiaViewModel
 import com.vigia.app.ui.theme.VigiaTheme
 import com.vigia.app.ui.theme.VigiaThemeColors
@@ -141,6 +139,7 @@ private fun VigiaRoot(viewModel: VigiaViewModel) {
     val colors = VigiaThemeColors.current
     val snackbarHostState = remember { SnackbarHostState() }
     var selectedTab by remember { mutableIntStateOf(0) }
+    var historySubTab by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(state.statusMessage, state.errorMessage) {
         val msg = state.errorMessage ?: state.statusMessage
@@ -264,15 +263,8 @@ private fun VigiaRoot(viewModel: VigiaViewModel) {
                                     NavigationBarItem(
                                         selected = selectedTab == 2,
                                         onClick = { selectedTab = 2 },
-                                        icon = { Icon(Icons.Default.ShoppingBag, contentDescription = "Compras") },
-                                        label = { Text("Compras") },
-                                        colors = navItemColors,
-                                    )
-                                    NavigationBarItem(
-                                        selected = selectedTab == 3,
-                                        onClick = { selectedTab = 3 },
-                                        icon = { Icon(Icons.Default.Settings, contentDescription = "Configurações") },
-                                        label = { Text("Configs") },
+                                        icon = { Icon(Icons.Default.Settings, contentDescription = "Ajustes") },
+                                        label = { Text("Ajustes") },
                                         colors = navItemColors,
                                     )
                                 }
@@ -292,23 +284,25 @@ private fun VigiaRoot(viewModel: VigiaViewModel) {
                                     state = state,
                                     onToggleMonitoring = viewModel::toggleMonitoring,
                                     onRefresh = viewModel::refreshAll,
-                                    onOpenGlobalHistory = { selectedTab = 1 },
+                                    onOpenGlobalHistory = {
+                                        historySubTab = 0
+                                        selectedTab = 1
+                                    },
                                     onSaveProduct = viewModel::upsertProduct,
                                     onRemoveProduct = viewModel::removeProduct,
                                     onConsumeShareUrl = viewModel::consumeIncomingShareUrl,
                                 )
-                                1 -> AvailabilityHistoryContent(
-                                    entries = state.availabilityHistory,
-                                    onRefresh = viewModel::refreshAll,
-                                )
-                                2 -> StatusHistoryScreen(
+                                1 -> HistoryHubScreen(
                                     state = state,
+                                    selectedSubTab = historySubTab,
+                                    onSelectSubTab = { historySubTab = it },
                                     onRefresh = viewModel::refreshAll,
                                 )
                                 else -> SettingsScreen(
                                     state = state,
                                     onUpdateInterval = viewModel::updateMonitoringInterval,
                                     onSaveSettings = viewModel::saveSettings,
+                                    onRefresh = viewModel::refreshAll,
                                     onCheckApkUpdate = viewModel::checkForApkUpdate,
                                     onInstallApk = viewModel::downloadAndInstallApk,
                                     onNotifyMessage = viewModel::notifyMessage,

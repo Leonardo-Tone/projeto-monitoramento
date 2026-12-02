@@ -5,9 +5,17 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -36,6 +44,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -44,34 +53,107 @@ import com.vigia.app.ui.theme.VigiaCard
 import com.vigia.app.ui.theme.VigiaPill
 import com.vigia.app.ui.theme.VigiaThemeColors
 
-private fun profileLabel(key: String): String = when (key) {
-    "amazonMonitor" -> "Amazon · Monitoramento"
-    "amazonPurchase" -> "Amazon · Compra"
-    "mlMonitor" -> "ML · Monitoramento"
-    "mlPurchase" -> "ML · Compra"
-    else -> key
-}
+@Composable
+fun HistoryHubScreen(
+    state: VigiaUiState,
+    selectedSubTab: Int,
+    onSelectSubTab: (Int) -> Unit,
+    onRefresh: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = VigiaThemeColors.current
 
-private fun profileStatusLabel(status: String): String = when (status) {
-    "configured" -> "Configurado"
-    "open" -> "Janela aberta"
-    "error" -> "Erro / Sessão expirada"
-    "unconfigured" -> "Não configurado"
-    else -> status
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(colors.surface),
+    ) {
+        // Seletor segmentado limpo: Disponibilidade | Compras
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(colors.raised)
+                .border(1.dp, colors.line, RoundedCornerShape(10.dp))
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            HistorySegmentTab(
+                label = "Disponibilidade (${state.availabilityHistory.size})",
+                selected = selectedSubTab == 0,
+                onClick = { onSelectSubTab(0) },
+                modifier = Modifier.weight(1f),
+            )
+            HistorySegmentTab(
+                label = "Compras (${state.purchaseOrders.size})",
+                selected = selectedSubTab == 1,
+                onClick = { onSelectSubTab(1) },
+                modifier = Modifier.weight(1f),
+            )
+        }
+
+        AnimatedContent(
+            targetState = selectedSubTab,
+            transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(100)) },
+            label = "history_subtab_transition",
+            modifier = Modifier.weight(1f),
+        ) { subTab ->
+            if (subTab == 0) {
+                AvailabilityHistoryContent(
+                    entries = state.availabilityHistory,
+                    onRefresh = onRefresh,
+                )
+            } else {
+                PurchaseOrdersHistoryContent(
+                    state = state,
+                    onRefresh = onRefresh,
+                )
+            }
+        }
+    }
 }
 
 @Composable
-fun StatusHistoryScreen(
-    state: VigiaUiState,
+private fun HistorySegmentTab(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
     modifier: Modifier = Modifier,
+) {
+    val colors = VigiaThemeColors.current
+    val shape = RoundedCornerShape(8.dp)
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(if (selected) colors.paper else Color.Transparent)
+            .then(if (selected) Modifier.border(1.dp, colors.line, shape) else Modifier)
+            .clickable(onClick = onClick)
+            .padding(vertical = 10.dp, horizontal = 8.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            color = if (selected) colors.ink else colors.muted,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+fun PurchaseOrdersHistoryContent(
+    state: VigiaUiState,
     onRefresh: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val colors = VigiaThemeColors.current
 
     LazyColumn(
         modifier = modifier.fillMaxSize().background(colors.surface),
-        contentPadding = PaddingValues(16.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item(key = "orders_header", contentType = "header") {
@@ -80,21 +162,21 @@ fun StatusHistoryScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "Histórico de Compras",
-                        style = MaterialTheme.typography.headlineSmall,
+                        style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold,
                         color = colors.ink,
                     )
                     Text(
-                        text = "Sincronizado globalmente entre seus PCs",
+                        text = "Pedidos automáticos sincronizados globalmente",
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.muted,
                     )
                 }
                 IconButton(onClick = onRefresh) {
-                    Icon(Icons.Default.Refresh, contentDescription = "Atualizar", tint = colors.secondary)
+                    Icon(Icons.Default.Refresh, contentDescription = "Atualizar compras", tint = colors.secondary)
                 }
             }
         }
@@ -118,7 +200,7 @@ fun StatusHistoryScreen(
                 val statusUpper = order.status.uppercase()
                 val (bg, fg) = when (statusUpper) {
                     "CARD_PAID", "COMPLETED" -> colors.greenWash to colors.green
-                    "PIX_PENDING" -> colors.accentWash to colors.accent
+                    "PIX_PENDING", "AWAITING_PIX_PAYMENT" -> colors.accentWash to colors.accent
                     "BLOCKED", "FAILED", "UNCERTAIN" -> colors.warningWash to colors.error
                     else -> colors.raised to colors.secondary
                 }
@@ -226,72 +308,6 @@ fun StatusHistoryScreen(
                                     Spacer(Modifier.width(6.dp))
                                     Text("Ver item", color = colors.ink)
                                 }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        item(key = "pcs_header", contentType = "header") {
-            Spacer(Modifier.height(6.dp))
-            Text(
-                text = "Computadores e Perfis",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.Bold,
-                color = colors.ink,
-            )
-        }
-
-        if (state.pcs.isEmpty()) {
-            item(key = "pcs_empty", contentType = "empty") {
-                VigiaCard(modifier = Modifier.fillMaxWidth()) {
-                    Text("Nenhum computador reportou status ainda.", style = MaterialTheme.typography.bodySmall, color = colors.muted)
-                }
-            }
-        } else {
-            items(
-                items = state.pcs,
-                key = { it.pcId },
-                contentType = { "pc_card" },
-            ) { pc ->
-                VigiaCard(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = pc.name.ifBlank { pc.pcId },
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.SemiBold,
-                            color = colors.ink,
-                        )
-                        VigiaPill(
-                            text = if (pc.online) "Online" else "Offline",
-                            backgroundColor = if (pc.online) colors.greenWash else colors.raised,
-                            contentColor = if (pc.online) colors.green else colors.muted,
-                        )
-                    }
-                    if (pc.appVersion.isNotBlank()) {
-                        Spacer(Modifier.height(2.dp))
-                        Text("Vigia Desktop v${pc.appVersion}", style = MaterialTheme.typography.labelSmall, color = colors.muted)
-                    }
-                    if (pc.profilesStatus.isNotEmpty()) {
-                        Spacer(Modifier.height(8.dp))
-                        pc.profilesStatus.forEach { (k, v) ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(profileLabel(k), style = MaterialTheme.typography.bodySmall, color = colors.secondary)
-                                val (bg, fg) = when (v) {
-                                    "configured" -> colors.greenWash to colors.green
-                                    "error" -> colors.warningWash to colors.error
-                                    else -> colors.raised to colors.muted
-                                }
-                                VigiaPill(text = profileStatusLabel(v), backgroundColor = bg, contentColor = fg)
                             }
                         }
                     }

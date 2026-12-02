@@ -8,6 +8,7 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import okhttp3.CacheControl
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
@@ -35,6 +36,7 @@ class VigiaApiClient(
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
     private val client = HttpClients.apiClient(context)
     private val sseClient = HttpClients.sseClient
+    private val downloadClient = HttpClients.downloadClient
 
     fun buildGoogleLoginUrl(): String {
         val localState = sessionStore.issueOAuthState()
@@ -160,22 +162,59 @@ class VigiaApiClient(
         return json.decodeFromString(raw)
     }
 
-    suspend fun downloadApk(filename: String, targetFile: File): File = withContext(Dispatchers.IO) {
+    suspend fun downloadApk(
+        filename: String,
+        targetFile: File,
+        onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit = { _, _ -> },
+    ): File = withContext(Dispatchers.IO) {
         val token = sessionStore.sessionToken ?: throw ApiException(401, "Sessão não autenticada.")
         val encoded = URLEncoder.encode(filename, "UTF-8").replace("+", "%20")
         val request = Request.Builder()
             .url("${sessionStore.vpsUrl}/api/updates/download/$encoded")
             .header("Authorization", "Bearer $token")
+            .header("Accept-Encoding", "identity")
+            .cacheControl(CacheControl.FORCE_NETWORK)
             .get()
             .build()
-        client.newCall(request).execute().use { response ->
+        val partFile = File(targetFile.parentFile, "${targetFile.name}.part")
+        downloadClient.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
                 throw ApiException(response.code, "Falha ao baixar APK (HTTP ${response.code}).")
             }
+            val body = response.body ?: throw ApiException(500, "Resposta vazia ao baixar APK.")
+            val totalBytes = body.contentLength()
             targetFile.parentFile?.mkdirs()
-            response.body?.byteStream()?.use { input ->
-                targetFile.outputStream().use { output -> input.copyTo(output) }
-            } ?: throw ApiException(500, "Resposta vazia ao baixar APK.")
+            if (partFile.exists()) partFile.delete()
+            var downloaded = 0L
+            body.byteStream().use { input ->
+                partFile.outputStream().use { output ->
+                    val buffer = ByteArray(16 * 1024)
+                    var lastEmitMs = 0L
+                    onProgress(0L, totalBytes)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read == -1) break
+                        output.write(buffer, 0, read)
+                        downloaded += read
+                        val now = System.currentTimeMillis()
+                        if (now - lastEmitMs >= 80L) {
+                            onProgress(downloaded, totalBytes)
+                            lastEmitMs = now
+                        }
+                    }
+                    output.flush()
+                    onProgress(downloaded, totalBytes)
+                }
+            }
+            if (totalBytes > 0L && downloaded != totalBytes) {
+                partFile.delete()
+                throw IOException("Download incompleto ($downloaded de $totalBytes bytes). Tente novamente.")
+            }
+            if (targetFile.exists()) targetFile.delete()
+            if (!partFile.renameTo(targetFile)) {
+                partFile.copyTo(targetFile, overwrite = true)
+                partFile.delete()
+            }
         }
         targetFile
     }

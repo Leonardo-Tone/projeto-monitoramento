@@ -17,6 +17,15 @@ object HttpClients {
             .build()
     }
 
+    val downloadClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(20, TimeUnit.SECONDS)
+            .readTimeout(180, TimeUnit.SECONDS)
+            .writeTimeout(60, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+
     fun apiClient(context: Context): OkHttpClient {
         return sharedApiClient ?: synchronized(this) {
             sharedApiClient ?: OkHttpClient.Builder()

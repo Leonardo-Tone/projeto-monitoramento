@@ -367,11 +367,11 @@ export class AuthClient {
     });
   }
 
-  async sendPcHeartbeat({ pcId, name, appVersion, profilesStatus }) {
+  async sendPcHeartbeat({ pcId, name, appVersion, profilesStatus, lastCycleAt = null }) {
     if (!this.authenticated) return null;
     return this.request('/api/pcs/heartbeat', {
       method: 'POST',
-      body: { pcId, name, appVersion, profilesStatus },
+      body: { pcId, name, appVersion, profilesStatus, ...(lastCycleAt ? { lastCycleAt } : {}) },
     });
   }
 

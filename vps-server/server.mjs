@@ -276,12 +276,7 @@ export function createVpsServer({
       }
 
       if (req.method === 'GET' && url.pathname === '/health') {
-        return sendJson(200, {
-          ok: true,
-          service: 'vigia-vps',
-          oauthConfigured: Boolean(googleClientId && googleClientSecret),
-          fcmConfigured: Boolean(resolvedFcmClient?.enabled),
-        });
+        return sendJson(200, { ok: true });
       }
 
       if (req.method === 'GET' && url.pathname === '/auth/google/start') {
@@ -644,6 +639,7 @@ export function createVpsServer({
               name: body.name ?? session.deviceLabel,
               appVersion: body.appVersion ?? '',
               profilesStatus: body.profilesStatus ?? {},
+              lastCycleAt: body.lastCycleAt ?? null,
             });
           } catch (err) {
             return sendJson(400, { error: err.message });

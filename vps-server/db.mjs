@@ -202,6 +202,9 @@ export function openDatabase(dbPath) {
   for (const col of ['title TEXT', 'image_url TEXT', 'seller_id TEXT', 'reputation_level TEXT', 'power_seller_status TEXT', 'eligibility_reason TEXT']) {
     try { db.exec(`ALTER TABLE product_runtime_state ADD COLUMN ${col}`); } catch {}
   }
+  try {
+    db.exec("ALTER TABLE pc_devices ADD COLUMN last_cycle_at_json TEXT NOT NULL DEFAULT '{}'");
+  } catch {}
 
   const nowIso = () => new Date().toISOString();
 
@@ -481,34 +484,51 @@ export function openDatabase(dbPath) {
 
     // --- PCs & Heartbeat ---
 
-    upsertPcHeartbeat(userId, { pcId, name = '', appVersion = '', profilesStatus = {} }) {
+    upsertPcHeartbeat(userId, { pcId, name = '', appVersion = '', profilesStatus = {}, lastCycleAt = null }) {
       const safePcId = String(pcId ?? '').trim().slice(0, 100);
       if (!safePcId) throw new Error('pcId é obrigatório.');
       const now = nowIso();
       const safeName = String(name ?? '').trim().slice(0, 100);
       const safeVersion = String(appVersion ?? '').trim().slice(0, 40);
       const profilesJson = JSON.stringify(profilesStatus && typeof profilesStatus === 'object' ? profilesStatus : {});
-      const existing = db.prepare('SELECT pc_id, user_id AS userId, profiles_status_json AS profilesStatusJson, last_seen_at AS lastSeenAt FROM pc_devices WHERE pc_id = ?').get(safePcId);
+      const sanitizeLastCycle = (obj) => {
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+        const clean = {};
+        for (const k of ['amazon', 'ml']) {
+          if (typeof obj[k] === 'string' && obj[k].trim()) clean[k] = obj[k].trim().slice(0, 60);
+        }
+        return JSON.stringify(clean);
+      };
+      const existing = db.prepare('SELECT pc_id, user_id AS userId, profiles_status_json AS profilesStatusJson, last_cycle_at_json AS lastCycleAtJson, last_seen_at AS lastSeenAt FROM pc_devices WHERE pc_id = ?').get(safePcId);
       if (existing && existing.userId !== userId) {
         throw new Error('Este pcId pertence a outro usuário.');
       }
+      const lastCycleJson = sanitizeLastCycle(lastCycleAt) ?? existing?.lastCycleAtJson ?? '{}';
       const wasOnline = existing ? (Date.now() - Date.parse(existing.lastSeenAt)) <= 90_000 : false;
       const profilesChanged = !existing || existing.profilesStatusJson !== profilesJson;
       if (existing) {
         db.prepare(`
           UPDATE pc_devices
-          SET name = ?, app_version = ?, profiles_status_json = ?, last_seen_at = ?
+          SET name = ?, app_version = ?, profiles_status_json = ?, last_cycle_at_json = ?, last_seen_at = ?
           WHERE pc_id = ?
-        `).run(safeName || safePcId, safeVersion, profilesJson, now, safePcId);
+        `).run(safeName || safePcId, safeVersion, profilesJson, lastCycleJson, now, safePcId);
       } else {
         const countRow = db.prepare('SELECT COUNT(*) AS count FROM pc_devices WHERE user_id = ?').get(userId);
         if ((countRow?.count ?? 0) >= 20) {
           throw new Error('Limite máximo de 20 computadores por conta atingido.');
         }
         db.prepare(`
-          INSERT INTO pc_devices (pc_id, user_id, name, app_version, profiles_status_json, last_seen_at, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?)
-        `).run(safePcId, userId, safeName || safePcId, safeVersion, profilesJson, now, now);
+          INSERT INTO pc_devices (pc_id, user_id, name, app_version, profiles_status_json, last_cycle_at_json, last_seen_at, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(safePcId, userId, safeName || safePcId, safeVersion, profilesJson, lastCycleJson, now, now);
+      }
+      // Remove registros antigos OFFLINE com o mesmo nome (ex: reinstalação ou troca dev <-> desktop no mesmo PC)
+      if (safeName) {
+        const staleCutoff = new Date(Date.now() - 90_000).toISOString();
+        db.prepare(`
+          DELETE FROM pc_devices
+          WHERE user_id = ? AND pc_id != ? AND LOWER(name) = LOWER(?) AND last_seen_at < ?
+        `).run(userId, safePcId, safeName, staleCutoff);
       }
       return {
         pcId: safePcId,
@@ -522,7 +542,7 @@ export function openDatabase(dbPath) {
     listPcs(userId, { onlineWindowMs = 90_000, nowMs = Date.now() } = {}) {
       const rows = db.prepare(`
         SELECT pc_id AS pcId, name, app_version AS appVersion, profiles_status_json AS profilesStatusJson,
-               last_seen_at AS lastSeenAt, created_at AS createdAt
+               last_cycle_at_json AS lastCycleAtJson, last_seen_at AS lastSeenAt, created_at AS createdAt
         FROM pc_devices
         WHERE user_id = ?
         ORDER BY created_at ASC, pc_id ASC
@@ -532,11 +552,14 @@ export function openDatabase(dbPath) {
         const online = Number.isFinite(lastSeenMs) && (nowMs - lastSeenMs) <= onlineWindowMs;
         let profilesStatus = {};
         try { profilesStatus = JSON.parse(row.profilesStatusJson); } catch {}
+        let lastCycleAt = {};
+        try { lastCycleAt = JSON.parse(row.lastCycleAtJson || '{}'); } catch {}
         return {
           pcId: row.pcId,
           name: row.name,
           appVersion: row.appVersion,
           profilesStatus,
+          lastCycleAt,
           online,
           lastSeenAt: row.lastSeenAt,
           createdAt: row.createdAt,

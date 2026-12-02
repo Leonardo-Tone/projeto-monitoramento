@@ -34,9 +34,21 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okhttp3.Call
 import java.io.File
 import java.util.UUID
+
+@Immutable
+data class ApkDownloadProgress(
+    val active: Boolean = false,
+    val phase: String = "",
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = -1L,
+) {
+    val fraction: Float?
+        get() = if (totalBytes > 0L) (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else null
+}
 
 @Immutable
 data class VigiaUiState(
@@ -58,6 +70,7 @@ data class VigiaUiState(
     val availabilityHistory: List<AvailabilityHistoryEntry> = emptyList(),
     val incomingShareUrl: String? = null,
     val availableUpdate: UpdateManifest? = null,
+    val apkDownload: ApkDownloadProgress = ApkDownloadProgress(),
     val statusMessage: String? = null,
     val errorMessage: String? = null,
 )
@@ -457,6 +470,7 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun downloadAndInstallApk(manifest: UpdateManifest) {
+        if (_uiState.value.apkDownload.active) return
         val filename = manifest.filename?.trim() ?: return
         val expectedSha256 = manifest.sha256?.trim().orEmpty()
         if (!Regex("^[a-zA-Z0-9._-]+\\.apk$").matches(filename)) {
@@ -468,23 +482,64 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
         viewModelScope.launch {
-            _uiState.update { it.copy(loading = true, errorMessage = null) }
+            val versionLabel = manifest.version?.let { "v$it" } ?: "nova versão"
+            _uiState.update {
+                it.copy(
+                    loading = true,
+                    errorMessage = null,
+                    apkDownload = ApkDownloadProgress(active = true, phase = "Conectando para baixar $versionLabel…"),
+                )
+            }
             try {
                 val updatesDir = File(getApplication<Application>().cacheDir, "updates").apply { mkdirs() }
                 val target = File(updatesDir, filename)
                 if (!target.canonicalPath.startsWith(updatesDir.canonicalPath + File.separator)) {
                     throw SecurityException("Caminho de destino inválido para o APK.")
                 }
-                api.downloadApk(filename, target)
-                val actual = ApkUpdater.sha256Hex(target)
-                if (!actual.equals(expectedSha256, ignoreCase = true)) {
-                    target.delete()
-                    throw IllegalStateException("Integridade do APK falhou (SHA-256 divergente).")
+                api.downloadApk(filename, target) { downloaded, total ->
+                    _uiState.update {
+                        it.copy(
+                            apkDownload = ApkDownloadProgress(
+                                active = true,
+                                phase = "Baixando $versionLabel…",
+                                downloadedBytes = downloaded,
+                                totalBytes = total,
+                            ),
+                        )
+                    }
                 }
-                _uiState.update { it.copy(loading = false, statusMessage = "Abrindo instalador do APK…") }
+                _uiState.update {
+                    it.copy(
+                        apkDownload = it.apkDownload.copy(
+                            phase = "Verificando integridade (SHA-256)…",
+                            totalBytes = -1L,
+                        ),
+                    )
+                }
+                val actual = withContext(Dispatchers.IO) { ApkUpdater.sha256Hex(target) }
+                if (!actual.equals(expectedSha256, ignoreCase = true)) {
+                    val fileSize = target.length()
+                    target.delete()
+                    throw IllegalStateException(
+                        "Integridade do APK falhou (${fileSize} B · obtido ${actual.take(8)}… vs esperado ${expectedSha256.take(8)}…).",
+                    )
+                }
+                _uiState.update {
+                    it.copy(
+                        loading = false,
+                        apkDownload = ApkDownloadProgress(),
+                        statusMessage = "Download concluído! Abrindo instalador…",
+                    )
+                }
                 ApkUpdater.launchInstaller(getApplication(), target)
             } catch (e: Exception) {
-                _uiState.update { it.copy(loading = false, errorMessage = e.message ?: "Falha ao baixar APK.") }
+                _uiState.update {
+                    it.copy(
+                        loading = false,
+                        apkDownload = ApkDownloadProgress(),
+                        errorMessage = e.message ?: "Falha ao baixar APK.",
+                    )
+                }
             }
         }
     }

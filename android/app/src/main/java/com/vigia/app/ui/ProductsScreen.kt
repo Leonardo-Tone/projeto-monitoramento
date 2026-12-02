@@ -38,6 +38,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.History
@@ -126,6 +127,7 @@ fun ProductsScreen(
 
     var selectedProductForDetail by remember { mutableStateOf<ProductItem?>(null) }
     var historyForProduct by remember { mutableStateOf<ProductItem?>(null) }
+    var showComputersSheet by remember { mutableStateOf(false) }
     var editingProduct by remember { mutableStateOf<ProductItem?>(null) }
     var showProductDialog by remember { mutableStateOf(false) }
     var prefillUrl by remember { mutableStateOf<String?>(null) }
@@ -160,6 +162,19 @@ fun ProductsScreen(
                 storeOk && searchOk
             }
         }
+    }
+
+    val storeLastCycleAt = remember(state.pcs) {
+        val map = mutableMapOf<String, String>()
+        for (pc in state.pcs) {
+            for ((store, ts) in pc.lastCycleAt) {
+                if (ts.isNotBlank()) {
+                    val cur = map[store]
+                    if (cur == null || ts > cur) map[store] = ts
+                }
+            }
+        }
+        map
     }
 
     val bannerBg by animateColorAsState(
@@ -227,20 +242,35 @@ fun ProductsScreen(
                                 Spacer(Modifier.height(4.dp))
                                 val activePcs = maxOf(state.monitoring.activePcCount, state.pcs.count { it.online })
                                 val effSec = (state.monitoring.effectiveIntervalMs / 1000L).coerceAtLeast(1L)
-                                Text(
-                                    text = when {
-                                        activePcs <= 0 && state.monitoring.running ->
-                                            "Nenhum PC online · aguardando computador reconectar"
-                                        activePcs <= 0 ->
-                                            "Nenhum PC online · abra o Vigia no computador"
-                                        activePcs > 1 ->
-                                            "$activePcs PCs online · ~${effSec}s efetivos (${state.monitoring.intervalSeconds}s/PC)"
-                                        else ->
-                                            "$activePcs PC online · intervalo ${state.monitoring.intervalSeconds}s"
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (activePcs <= 0) colors.warning else colors.secondary,
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable { showComputersSheet = true }
+                                        .padding(vertical = 2.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Computer,
+                                        contentDescription = "Ver computadores",
+                                        tint = if (activePcs <= 0) colors.warning else colors.secondary,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                    Spacer(Modifier.width(5.dp))
+                                    Text(
+                                        text = when {
+                                            activePcs <= 0 && state.monitoring.running ->
+                                                "Nenhum PC online · toque para ver"
+                                            activePcs <= 0 ->
+                                                "Nenhum PC online · abra no PC"
+                                            activePcs > 1 ->
+                                                "$activePcs PCs online · ~${effSec}s (${state.monitoring.intervalSeconds}s/PC)"
+                                            else ->
+                                                "$activePcs PC online · ${state.monitoring.intervalSeconds}s"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (activePcs <= 0) colors.warning else colors.secondary,
+                                    )
+                                }
                             }
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 val canToggle = state.monitoring.running || maxOf(state.monitoring.activePcCount, state.pcs.count { it.online }) > 0
@@ -391,6 +421,7 @@ fun ProductsScreen(
                     ProductCard(
                         product = product,
                         runtime = state.runtimeByProductId[product.id],
+                        storeLastCycleAt = storeLastCycleAt[product.store],
                         onClick = onCardClick,
                         onEdit = onEditProduct,
                         onDelete = onDeleteProduct,
@@ -420,6 +451,7 @@ fun ProductsScreen(
         ProductDetailSheet(
             product = currentProduct,
             runtime = state.runtimeByProductId[currentProduct.id],
+            storeLastCycleAt = storeLastCycleAt[currentProduct.store],
             onDismiss = { selectedProductForDetail = null },
             onOpenHistory = {
                 selectedProductForDetail = null
@@ -469,6 +501,27 @@ fun ProductsScreen(
                 onSaveProduct(editingProduct?.id, url, name, target, quantity, alert, auto, sellerId, notifLevel)
             },
         )
+    }
+
+    if (showComputersSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { showComputersSheet = false },
+            sheetState = sheetState,
+            containerColor = colors.surface,
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(start = 16.dp, end = 16.dp, bottom = 28.dp),
+            ) {
+                ComputersSection(
+                    pcs = state.pcs,
+                    onRefresh = onRefresh,
+                )
+            }
+        }
     }
 
     productToDelete?.let { target ->
@@ -534,6 +587,7 @@ private fun MonitoringStatusDot(
 private fun ProductCard(
     product: ProductItem,
     runtime: RuntimeProductState?,
+    storeLastCycleAt: String?,
     modifier: Modifier = Modifier,
     onClick: (ProductItem) -> Unit,
     onEdit: (ProductItem) -> Unit,
@@ -560,8 +614,11 @@ private fun ProductCard(
         val d = runtime?.delivery?.takeIf { it.isNotBlank() } ?: "Não informado"
         "Vendido por $s · Entregue por $d"
     }
-    val lastCheckShort = remember(runtime?.lastCheckedAt) {
-        "Último: ${VigiaFormatters.formatDateTime(runtime?.lastCheckedAt, short = true)}"
+    val effectiveLastCheck = remember(runtime?.lastCheckedAt, storeLastCycleAt) {
+        listOfNotNull(runtime?.lastCheckedAt?.takeIf { it.isNotBlank() }, storeLastCycleAt?.takeIf { it.isNotBlank() }).maxOrNull()
+    }
+    val lastCheckShort = remember(effectiveLastCheck) {
+        "Último: ${VigiaFormatters.formatDateTime(effectiveLastCheck, short = true)}"
     }
 
     VigiaCard(
@@ -672,6 +729,7 @@ private fun ProductCard(
 private fun ProductDetailSheet(
     product: ProductItem,
     runtime: RuntimeProductState?,
+    storeLastCycleAt: String?,
     onDismiss: () -> Unit,
     onOpenHistory: () -> Unit,
     onEdit: () -> Unit,
@@ -734,7 +792,11 @@ private fun ProductDetailSheet(
                     VigiaFormatters.reputationLabel(runtime?.reputationLevel, runtime?.powerSellerStatus),
                 )
             }
-            DetailRow("Último monitoramento", VigiaFormatters.formatDateTime(runtime?.lastCheckedAt))
+            val effectiveLastCheck = listOfNotNull(
+                runtime?.lastCheckedAt?.takeIf { it.isNotBlank() },
+                storeLastCycleAt?.takeIf { it.isNotBlank() },
+            ).maxOrNull()
+            DetailRow("Última varredura", VigiaFormatters.formatDateTime(effectiveLastCheck))
 
             if (!runtime?.eligibilityReason.isNullOrBlank()) {
                 Text(

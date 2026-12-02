@@ -183,6 +183,7 @@ data class PcDevice(
     val name: String = "",
     val appVersion: String = "",
     val profilesStatus: Map<String, String> = emptyMap(),
+    val lastCycleAt: Map<String, String> = emptyMap(),
     val online: Boolean = false,
     val lastSeenAt: String? = null,
 )

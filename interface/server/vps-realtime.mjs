@@ -35,8 +35,8 @@ export async function collectProfilesStatus({ projectRoot, dataDirectory, servic
   const state = service.state();
   for (const [key, store, purpose] of entries) {
     const profile = chromeProfile(projectRoot, dataDirectory, store, purpose);
-    const isOpen = Boolean(state.accounts?.[profile.key]?.open);
-    if (isOpen) {
+    const accStatus = state.accounts?.[profile.key]?.status;
+    if (accStatus === 'open' || accStatus === 'opening') {
       out[key] = 'open';
       continue;
     }
@@ -44,11 +44,18 @@ export async function collectProfilesStatus({ projectRoot, dataDirectory, servic
       out[key] = 'error';
       continue;
     }
+    const profilePath = profile.userDataDir;
+    const defaultDir = profilePath && profile.profileDirectory ? join(profilePath, profile.profileDirectory) : profilePath;
     try {
-      await access(profile.directory);
+      await access(defaultDir);
       out[key] = 'configured';
     } catch {
-      out[key] = 'unconfigured';
+      try {
+        await access(profilePath);
+        out[key] = 'configured';
+      } catch {
+        out[key] = 'unconfigured';
+      }
     }
   }
   return out;
