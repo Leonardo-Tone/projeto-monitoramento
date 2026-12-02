@@ -170,6 +170,11 @@ export function openDatabase(dbPath) {
   } catch {
     // Coluna já existe
   }
+  try {
+    db.exec("ALTER TABLE auth_codes ADD COLUMN device_type TEXT NOT NULL DEFAULT 'desktop'");
+  } catch {
+    // Coluna já existe
+  }
 
   const nowIso = () => new Date().toISOString();
 
@@ -262,6 +267,14 @@ export function openDatabase(dbPath) {
       return this.getUserById(id);
     },
 
+    getUserByEmail(email) {
+      const normalized = normalizeEmail(email);
+      return db.prepare(`
+        SELECT id, google_sub AS googleSub, email, name, picture, role, created_at AS createdAt, last_login_at AS lastLoginAt
+        FROM users WHERE email = ?
+      `).get(normalized) ?? null;
+    },
+
     getUserById(id) {
       const row = db.prepare(`
         SELECT id, google_sub AS googleSub, email, name, picture, role, created_at AS createdAt, last_login_at AS lastLoginAt
@@ -297,23 +310,28 @@ export function openDatabase(dbPath) {
       return row;
     },
 
-    createAuthCode(userId, ttlSeconds = 60) {
+    createAuthCode(userId, options = {}) {
+      const ttlSeconds = typeof options === 'number' ? options : (options?.ttlSeconds ?? 60);
+      const safeType = options?.deviceType === 'android' ? 'android' : 'desktop';
       const code = randomBytes(32).toString('base64url');
       const now = Date.now();
       db.prepare('DELETE FROM auth_codes WHERE expires_at < ?').run(new Date(now).toISOString());
       db.prepare(`
-        INSERT INTO auth_codes (code, user_id, created_at, expires_at)
-        VALUES (?, ?, ?, ?)
-      `).run(code, userId, new Date(now).toISOString(), new Date(now + ttlSeconds * 1000).toISOString());
+        INSERT INTO auth_codes (code, user_id, device_type, created_at, expires_at)
+        VALUES (?, ?, ?, ?, ?)
+      `).run(code, userId, safeType, new Date(now).toISOString(), new Date(now + ttlSeconds * 1000).toISOString());
       return code;
     },
 
     consumeAuthCode(code) {
-      const row = db.prepare('SELECT code, user_id AS userId, expires_at AS expiresAt FROM auth_codes WHERE code = ?').get(code);
+      const row = db.prepare('SELECT code, user_id AS userId, device_type AS deviceType, expires_at AS expiresAt FROM auth_codes WHERE code = ?').get(code);
       if (!row) return null;
       db.prepare('DELETE FROM auth_codes WHERE code = ?').run(code);
       if (Date.parse(row.expiresAt) < Date.now()) return null;
-      return row.userId;
+      return {
+        userId: row.userId,
+        deviceType: row.deviceType === 'android' ? 'android' : 'desktop',
+      };
     },
 
     createSession(userId, { ttlDays = 30, deviceLabel = '', deviceType = 'desktop' } = {}) {
@@ -456,6 +474,10 @@ export function openDatabase(dbPath) {
           WHERE pc_id = ?
         `).run(safeName || safePcId, safeVersion, profilesJson, now, safePcId);
       } else {
+        const countRow = db.prepare('SELECT COUNT(*) AS count FROM pc_devices WHERE user_id = ?').get(userId);
+        if ((countRow?.count ?? 0) >= 20) {
+          throw new Error('Limite máximo de 20 computadores por conta atingido.');
+        }
         db.prepare(`
           INSERT INTO pc_devices (pc_id, user_id, name, app_version, profiles_status_json, last_seen_at, created_at)
           VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -699,11 +721,11 @@ export function openDatabase(dbPath) {
         FROM paired_devices
         WHERE user_id = ? AND device_id = ? AND revoked_at IS NULL
       `).get(userId, String(deviceId ?? ''));
-      if (!row) return false;
+      if (!row) return null;
       const now = nowIso();
       db.prepare("UPDATE paired_devices SET revoked_at = ?, fcm_token = '' WHERE device_id = ?").run(now, row.deviceId);
       db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(row.sessionTokenHash);
-      return true;
+      return { deviceId: row.deviceId, sessionTokenHash: row.sessionTokenHash };
     },
 
     // --- Telemetria por Delta ---
@@ -877,13 +899,17 @@ export function openDatabase(dbPath) {
       if (!['completed', 'pix_pending', 'failed'].includes(status)) {
         throw new Error('Status inválido (use completed, pix_pending ou failed).');
       }
+      const safePcId = String(pcId ?? '').trim();
+      if (!safePcId) {
+        return { ok: false, code: 'FORBIDDEN', error: 'pcId é obrigatório para finalizar um claim de compra.' };
+      }
       const row = db.prepare(`
         SELECT claim_id AS claimId, product_id AS productId, pc_id AS pcId, details_json AS detailsJson
         FROM purchase_claims
         WHERE user_id = ? AND claim_id = ?
       `).get(userId, String(claimId ?? ''));
       if (!row) return { ok: false, code: 'NOT_FOUND', error: 'Claim de compra não encontrado.' };
-      if (pcId && row.pcId !== pcId) {
+      if (row.pcId !== safePcId) {
         return { ok: false, code: 'FORBIDDEN', error: 'Apenas o PC dono do claim pode finalizá-lo.' };
       }
       let prevDetails = {};

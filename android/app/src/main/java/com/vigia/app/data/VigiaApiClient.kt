@@ -45,7 +45,8 @@ class VigiaApiClient(private val sessionStore: SessionStore) {
         .build()
 
     fun buildGoogleLoginUrl(): String {
-        val callback = URLEncoder.encode("vigia://auth/callback", "UTF-8")
+        val localState = sessionStore.issueOAuthState()
+        val callback = URLEncoder.encode("vigia://auth/callback?local_state=$localState", "UTF-8")
         return "${sessionStore.vpsUrl}/auth/google/start?callback=$callback"
     }
 

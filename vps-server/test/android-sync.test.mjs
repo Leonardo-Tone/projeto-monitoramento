@@ -449,3 +449,90 @@ test('serves Android APK update manifest (latest-android.json) and .apk binary',
     await rm(relDir, { recursive: true, force: true });
   }
 });
+
+test('Security hardening: blocks deviceType spoofing, closes SSE on device revoke, blocks cross-device revoke and missing pcId on claim complete', async () => {
+  const { app, baseUrl } = await startTestVps({
+    oauthExchange: async () => ({ googleSub: 'sub-sec', email: 'admin@gmail.com', name: 'Admin', picture: '' }),
+  });
+
+  try {
+    // 1. Tenta burlar deviceType enviando "desktop" para um authCode emitido via vigia://auth/callback
+    const spoofed = await loginAs(baseUrl, {
+      callback: 'vigia://auth/callback',
+      deviceLabel: 'Spoofed Android',
+      deviceType: 'desktop',
+    });
+    assert.equal(spoofed.deviceType, 'android');
+    assert.equal(spoofed.paired, false);
+    const blocked = await fetch(`${baseUrl}/api/user/data`, {
+      headers: { Authorization: `Bearer ${spoofed.sessionToken}` },
+    });
+    assert.equal(blocked.status, 403);
+    assert.equal((await blocked.json()).code, 'PAIRING_REQUIRED');
+
+    // 2. Pareia 2 celulares e abre SSE no celular 1
+    const pc = await loginAs(baseUrl, { deviceLabel: 'PC-Sec', deviceType: 'desktop' });
+    const pcHeaders = { Authorization: `Bearer ${pc.sessionToken}`, 'Content-Type': 'application/json' };
+
+    const pairPhone = async (label) => {
+      const qr = await (await fetch(`${baseUrl}/api/devices/pairing-token`, {
+        method: 'POST', headers: pcHeaders, body: JSON.stringify({ pcId: 'pc-sec' }),
+      })).json();
+      const mob = await loginAs(baseUrl, { callback: 'vigia://auth/callback', deviceLabel: label, deviceType: 'android' });
+      const paired = await (await fetch(`${baseUrl}/api/devices/pair`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${mob.sessionToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: qr.token, deviceName: label }),
+      })).json();
+      return { token: mob.sessionToken, deviceId: paired.device.deviceId };
+    };
+
+    const phone1 = await pairPhone('Phone 1');
+    const phone2 = await pairPhone('Phone 2');
+
+    // Celular 1 tenta revogar Celular 2 -> 403
+    const crossRevoke = await fetch(`${baseUrl}/api/devices/${phone2.deviceId}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${phone1.token}` },
+    });
+    assert.equal(crossRevoke.status, 403);
+
+    // Abre SSE no celular 1 e revoga celular 1 pelo PC -> stream SSE deve encerrar imediatamente
+    const sseRes = await fetch(`${baseUrl}/api/events/stream`, {
+      headers: { Authorization: `Bearer ${phone1.token}` },
+    });
+    assert.equal(sseRes.status, 200);
+    const reader = sseRes.body.getReader();
+    const firstChunk = await reader.read();
+    assert.equal(firstChunk.done, false);
+
+    const revRes = await fetch(`${baseUrl}/api/devices/${phone1.deviceId}`, {
+      method: 'DELETE',
+      headers: pcHeaders,
+    });
+    assert.equal(revRes.status, 200);
+
+    const nextChunk = await Promise.race([
+      reader.read(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('SSE não foi encerrado após revogação')), 2000)),
+    ]);
+    assert.equal(nextChunk.done, true);
+
+    // 3. completePurchaseClaim sem pcId é rejeitado com 403
+    const claim = await (await fetch(`${baseUrl}/api/purchases/claim`, {
+      method: 'POST',
+      headers: pcHeaders,
+      body: JSON.stringify({ productId: 'p-sec', pcId: 'pc-owner' }),
+    })).json();
+    assert.equal(claim.granted, true);
+
+    const noPcId = await fetch(`${baseUrl}/api/purchases/claim/${claim.claimId}/complete`, {
+      method: 'POST',
+      headers: pcHeaders,
+      body: JSON.stringify({ status: 'failed' }),
+    });
+    assert.equal(noPcId.status, 403);
+  } finally {
+    await app.close();
+  }
+});

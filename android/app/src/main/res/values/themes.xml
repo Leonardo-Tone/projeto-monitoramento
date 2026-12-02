@@ -1,3 +1,8 @@
 <resources>
-    <style name="Theme.Vigia" parent="android:Theme.Material.Light.NoActionBar" />
+    <style name="Theme.Vigia" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#F4F3EF</item>
+        <item name="android:statusBarColor">#F4F3EF</item>
+        <item name="android:navigationBarColor">#EBEAE5</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
 </resources>

@@ -10,6 +10,7 @@ import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material3.Button
@@ -34,6 +36,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.vigia.app.MainActivity
+import com.vigia.app.ui.theme.VigiaPill
+import com.vigia.app.ui.theme.VigiaTheme
 
 class FullScreenAlarmActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -58,27 +62,33 @@ class FullScreenAlarmActivity : ComponentActivity() {
         val pixCode = intent.getStringExtra(AlarmDispatcher.EXTRA_PIX_CODE).orEmpty()
 
         setContent {
-            MaterialTheme {
+            VigiaTheme(darkTheme = true) {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(Color(0xFF141210))
+                        .background(Color(0xFF191A18))
                         .padding(28.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
+                    VigiaPill(
+                        text = "VIGIA · ALARME EXTREMO",
+                        backgroundColor = Color(0xFF402D24),
+                        contentColor = Color(0xFFFFB18A),
+                    )
+                    Spacer(Modifier.height(20.dp))
                     Icon(
                         imageVector = Icons.Default.NotificationsActive,
                         contentDescription = null,
-                        tint = Color(0xFFFF6B4A),
-                        modifier = Modifier.size(72.dp),
+                        tint = Color(0xFFFFB18A),
+                        modifier = Modifier.size(68.dp),
                     )
                     Spacer(Modifier.height(20.dp))
                     Text(
                         text = title,
                         style = MaterialTheme.typography.headlineSmall,
                         fontWeight = FontWeight.Bold,
-                        color = Color.White,
+                        color = Color(0xFFF0EFE8),
                         textAlign = TextAlign.Center,
                     )
                     if (productName.isNotBlank()) {
@@ -86,7 +96,7 @@ class FullScreenAlarmActivity : ComponentActivity() {
                         Text(
                             text = productName,
                             style = MaterialTheme.typography.titleMedium,
-                            color = Color(0xFFE5DFD5),
+                            color = Color(0xFFD4D3C9),
                             textAlign = TextAlign.Center,
                         )
                     }
@@ -95,7 +105,7 @@ class FullScreenAlarmActivity : ComponentActivity() {
                         Text(
                             text = body,
                             style = MaterialTheme.typography.bodyLarge,
-                            color = Color(0xFFBDB6AA),
+                            color = Color(0xFFAEAFA5),
                             textAlign = TextAlign.Center,
                         )
                     }
@@ -110,10 +120,11 @@ class FullScreenAlarmActivity : ComponentActivity() {
                                 AlarmDispatcher.stopExtremeAlarm(this@FullScreenAlarmActivity)
                                 finish()
                             },
-                            modifier = Modifier.fillMaxWidth().height(54.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF1F7A4C)),
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth().height(52.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF235E43), contentColor = Color.White),
                         ) {
-                            Text("Copiar código PIX e silenciar")
+                            Text("Copiar código PIX e silenciar", fontWeight = FontWeight.SemiBold)
                         }
                         Spacer(Modifier.height(12.dp))
                     }
@@ -128,10 +139,11 @@ class FullScreenAlarmActivity : ComponentActivity() {
                             )
                             finish()
                         },
-                        modifier = Modifier.fillMaxWidth().height(54.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFF6B4A)),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth().height(52.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFA73E19), contentColor = Color.White),
                     ) {
-                        Text("Abrir Vigia e silenciar")
+                        Text("Abrir Vigia e silenciar", fontWeight = FontWeight.SemiBold)
                     }
                     Spacer(Modifier.height(12.dp))
                     OutlinedButton(
@@ -139,9 +151,11 @@ class FullScreenAlarmActivity : ComponentActivity() {
                             AlarmDispatcher.stopExtremeAlarm(this@FullScreenAlarmActivity)
                             finish()
                         },
-                        modifier = Modifier.fillMaxWidth().height(52.dp),
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(1.dp, Color(0xFF41423B)),
+                        modifier = Modifier.fillMaxWidth().height(50.dp),
                     ) {
-                        Text("Apenas silenciar alarme", color = Color.White)
+                        Text("Apenas silenciar alarme", color = Color(0xFFF0EFE8))
                     }
                 }
             }

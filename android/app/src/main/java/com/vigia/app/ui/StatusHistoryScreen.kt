@@ -3,31 +3,37 @@ package com.vigia.app.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.widget.Toast
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material3.Card
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.vigia.app.ui.theme.VigiaCard
+import com.vigia.app.ui.theme.VigiaPill
+import com.vigia.app.ui.theme.VigiaThemeColors
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 
@@ -54,9 +60,13 @@ fun StatusHistoryScreen(
     onRefresh: () -> Unit,
 ) {
     val context = LocalContext.current
+    val colors = VigiaThemeColors.current
 
     LazyColumn(
-        modifier = modifier.fillMaxSize().padding(16.dp),
+        modifier = modifier
+            .fillMaxSize()
+            .background(colors.surface)
+            .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
@@ -65,74 +75,67 @@ fun StatusHistoryScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("PCs e Perfis (somente leitura)", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                Text(
+                    text = "PCs e Perfis",
+                    style = MaterialTheme.typography.headlineSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = colors.ink,
+                )
                 IconButton(onClick = onRefresh) {
-                    Icon(Icons.Default.Refresh, contentDescription = "Atualizar")
+                    Icon(Icons.Default.Refresh, contentDescription = "Atualizar", tint = colors.secondary)
                 }
             }
         }
 
         if (state.pcs.isEmpty()) {
             item {
-                Text(
-                    text = "Nenhum computador reportou status ainda.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                VigiaCard(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = "Nenhum computador reportou status ainda.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = colors.muted,
+                    )
+                }
             }
         } else {
             items(state.pcs, key = { it.pcId }) { pc ->
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                VigiaCard(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
                         Text(
-                            text = "${pc.name.ifBlank { pc.pcId }} · ${if (pc.online) "Online" else "Offline"}",
+                            text = pc.name.ifBlank { pc.pcId },
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold,
-                            color = if (pc.online) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = colors.ink,
                         )
-                        if (pc.appVersion.isNotBlank()) {
-                            Text("Vigia Desktop v${pc.appVersion}", style = MaterialTheme.typography.bodySmall)
-                        }
-                        pc.profilesStatus.forEach { (k, v) ->
-                            Text(
-                                text = "• ${profileLabel(k)}: ${profileStatusLabel(v)}",
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                        }
+                        VigiaPill(
+                            text = if (pc.online) "Online" else "Offline",
+                            backgroundColor = if (pc.online) colors.greenWash else colors.raised,
+                            contentColor = if (pc.online) colors.green else colors.muted,
+                        )
                     }
-                }
-            }
-        }
-
-        item {
-            Spacer(Modifier.height(6.dp))
-            Text("Compras Recentes", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-        }
-
-        if (state.recentPurchases.isEmpty()) {
-            item {
-                Text("Nenhuma compra registrada.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        } else {
-            items(state.recentPurchases, key = { it.claimId }) { claim ->
-                val pixCode = claim.details?.get("pixCode")?.jsonPrimitive?.contentOrNull.orEmpty()
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text(
-                            text = "Status: ${claim.status} · PC: ${claim.pcId}",
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text("Produto ID: ${claim.productId}", style = MaterialTheme.typography.bodySmall)
-                        if (pixCode.isNotBlank()) {
-                            OutlinedButton(
-                                onClick = {
-                                    val clipboard = context.getSystemService(ClipboardManager::class.java)
-                                    clipboard?.setPrimaryClip(ClipData.newPlainText("PIX Vigia", pixCode))
-                                    Toast.makeText(context, "Código PIX copiado!", Toast.LENGTH_SHORT).show()
-                                },
+                    if (pc.appVersion.isNotBlank()) {
+                        Spacer(Modifier.height(4.dp))
+                        Text("Vigia Desktop v${pc.appVersion}", style = MaterialTheme.typography.bodySmall, color = colors.muted)
+                    }
+                    if (pc.profilesStatus.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        pc.profilesStatus.forEach { (k, v) ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Icon(Icons.Default.ContentCopy, contentDescription = null)
-                                Text("Copiar código PIX")
+                                Text(profileLabel(k), style = MaterialTheme.typography.bodySmall, color = colors.secondary)
+                                val (bg, fg) = when (v) {
+                                    "configured" -> colors.greenWash to colors.green
+                                    "error" -> colors.warningWash to colors.error
+                                    else -> colors.raised to colors.muted
+                                }
+                                VigiaPill(text = profileStatusLabel(v), backgroundColor = bg, contentColor = fg)
                             }
                         }
                     }
@@ -141,21 +144,68 @@ fun StatusHistoryScreen(
         }
 
         item {
-            Spacer(Modifier.height(6.dp))
-            Text("Alertas Recentes", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(4.dp))
+            Text("Compras Recentes", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = colors.ink)
+        }
+
+        if (state.recentPurchases.isEmpty()) {
+            item {
+                Text("Nenhuma compra registrada.", style = MaterialTheme.typography.bodySmall, color = colors.muted)
+            }
+        } else {
+            items(state.recentPurchases, key = { it.claimId }) { claim ->
+                val pixCode = claim.details?.get("pixCode")?.jsonPrimitive?.contentOrNull.orEmpty()
+                VigiaCard(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("PC: ${claim.pcId}", fontWeight = FontWeight.SemiBold, color = colors.ink)
+                        val (bg, fg) = when (claim.status) {
+                            "completed" -> colors.greenWash to colors.green
+                            "pix_pending" -> colors.accentWash to colors.accent
+                            "failed" -> colors.warningWash to colors.error
+                            else -> colors.raised to colors.muted
+                        }
+                        VigiaPill(text = claim.status, backgroundColor = bg, contentColor = fg)
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text("Produto: ${claim.productId}", style = MaterialTheme.typography.bodySmall, color = colors.secondary)
+                    if (pixCode.isNotBlank()) {
+                        Spacer(Modifier.height(10.dp))
+                        Button(
+                            onClick = {
+                                val clipboard = context.getSystemService(ClipboardManager::class.java)
+                                clipboard?.setPrimaryClip(ClipData.newPlainText("PIX Vigia", pixCode))
+                                Toast.makeText(context, "Código PIX copiado!", Toast.LENGTH_SHORT).show()
+                            },
+                            shape = RoundedCornerShape(8.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = colors.green, contentColor = Color.White),
+                        ) {
+                            Icon(Icons.Default.ContentCopy, contentDescription = null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Copiar código PIX")
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            Spacer(Modifier.height(4.dp))
+            Text("Alertas Recentes", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = colors.ink)
         }
 
         if (state.recentEvents.isEmpty()) {
             item {
-                Text("Nenhum alerta recente.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("Nenhum alerta recente.", style = MaterialTheme.typography.bodySmall, color = colors.muted)
             }
         } else {
             items(state.recentEvents, key = { it.eventId }) { ev ->
-                Card(modifier = Modifier.fillMaxWidth()) {
-                    Column(modifier = Modifier.padding(12.dp)) {
-                        Text(ev.eventType, fontWeight = FontWeight.SemiBold)
-                        Text(ev.createdAt, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
+                VigiaCard(modifier = Modifier.fillMaxWidth()) {
+                    Text(ev.eventType, fontWeight = FontWeight.SemiBold, color = colors.ink)
+                    Text(ev.createdAt, style = MaterialTheme.typography.bodySmall, color = colors.muted)
                 }
             }
         }

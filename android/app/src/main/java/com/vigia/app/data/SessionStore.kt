@@ -2,9 +2,12 @@ package com.vigia.app.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.util.Base64
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.vigia.app.BuildConfig
+import java.security.MessageDigest
+import java.security.SecureRandom
 
 class SessionStore(context: Context) {
     private val prefs: SharedPreferences = run {
@@ -72,8 +75,36 @@ class SessionStore(context: Context) {
             .remove(KEY_SESSION_TOKEN)
             .remove(KEY_USER_EMAIL)
             .remove(KEY_USER_NAME)
+            .remove(KEY_OAUTH_STATE)
+            .remove(KEY_OAUTH_STATE_EXPIRES)
             .putBoolean(KEY_PAIRED, false)
             .apply()
+    }
+
+    fun issueOAuthState(ttlMs: Long = 5 * 60 * 1000L): String {
+        val bytes = ByteArray(24)
+        SecureRandom().nextBytes(bytes)
+        val state = Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+        prefs.edit()
+            .putString(KEY_OAUTH_STATE, state)
+            .putLong(KEY_OAUTH_STATE_EXPIRES, System.currentTimeMillis() + ttlMs)
+            .apply()
+        return state
+    }
+
+    fun consumeOAuthState(received: String?): Boolean {
+        val expected = prefs.getString(KEY_OAUTH_STATE, null)
+        val expiresAt = prefs.getLong(KEY_OAUTH_STATE_EXPIRES, 0L)
+        prefs.edit()
+            .remove(KEY_OAUTH_STATE)
+            .remove(KEY_OAUTH_STATE_EXPIRES)
+            .apply()
+        if (received.isNullOrBlank() || expected.isNullOrBlank()) return false
+        if (System.currentTimeMillis() > expiresAt) return false
+        return MessageDigest.isEqual(
+            expected.toByteArray(Charsets.UTF_8),
+            received.toByteArray(Charsets.UTF_8),
+        )
     }
 
     companion object {
@@ -83,5 +114,7 @@ class SessionStore(context: Context) {
         private const val KEY_USER_NAME = "user_name"
         private const val KEY_PAIRED = "paired"
         private const val KEY_FCM_TOKEN = "fcm_token"
+        private const val KEY_OAUTH_STATE = "oauth_local_state"
+        private const val KEY_OAUTH_STATE_EXPIRES = "oauth_local_state_expires"
     }
 }

@@ -3,7 +3,7 @@ import { createReadStream, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { loadEnvFile } from './env.mjs';
-import { openDatabase, normalizeEmail } from './db.mjs';
+import { openDatabase, normalizeEmail, hashToken } from './db.mjs';
 import { generatePkce, buildGoogleAuthUrl, exchangeGoogleCode } from './oauth.mjs';
 import { createFcmClient, loadFcmServiceAccount, resolveNotificationLevel } from './fcm.mjs';
 
@@ -139,8 +139,35 @@ export function createVpsServer({
     resolvedFcmClient = createFcmClient({ serviceAccount });
   }
 
-  // Hub SSE em memória: userId -> Set<{ res, pcId, deviceType, timer }>
+  // Hub SSE em memória: userId -> Set<{ res, pcId, deviceType, tokenHash, timer }>
+  const MAX_SSE_PER_USER = 10;
   const sseClients = new Map();
+
+  const closeSseClient = (userId, client) => {
+    clearInterval(client.timer);
+    try { client.res.end(); } catch {}
+    const bucket = sseClients.get(userId);
+    if (bucket) {
+      bucket.delete(client);
+      if (bucket.size === 0) sseClients.delete(userId);
+    }
+  };
+
+  const closeSseByTokenHash = (tokenHash) => {
+    if (!tokenHash) return;
+    for (const [uid, bucket] of sseClients) {
+      for (const client of [...bucket]) {
+        if (client.tokenHash === tokenHash) closeSseClient(uid, client);
+      }
+    }
+  };
+
+  const closeSseByUserId = (userId) => {
+    if (!userId) return;
+    const bucket = sseClients.get(userId);
+    if (!bucket) return;
+    for (const client of [...bucket]) closeSseClient(userId, client);
+  };
 
   const emitUserEvent = (userId, eventName, payload) => {
     const clients = sseClients.get(userId);
@@ -356,8 +383,9 @@ export function createVpsServer({
           role: allowed.role,
         });
 
-        const authCode = db.createAuthCode(user.id);
         const target = new URL(oauthState.callbackUrl);
+        const boundDeviceType = target.protocol === 'vigia:' ? 'android' : 'desktop';
+        const authCode = db.createAuthCode(user.id, { deviceType: boundDeviceType });
         target.searchParams.set('code', authCode);
         res.writeHead(302, { Location: target.toString(), 'Cache-Control': 'no-store' });
         res.end();
@@ -368,16 +396,16 @@ export function createVpsServer({
         const body = await readJsonBody(req, 16384);
         const code = String(body.code ?? '').trim();
         if (!code) return sendJson(400, { error: 'Código de autenticação ausente.' });
-        const userId = db.consumeAuthCode(code);
-        if (!userId) return sendJson(401, { error: 'Código inválido ou expirado.' });
-        const user = db.getUserById(userId);
+        const authRecord = db.consumeAuthCode(code);
+        if (!authRecord) return sendJson(401, { error: 'Código inválido ou expirado.' });
+        const user = db.getUserById(authRecord.userId);
         if (!user || !db.getAllowedEmail(user.email)) {
           return sendJson(403, { error: 'Conta não autorizada.' });
         }
         const session = db.createSession(user.id, {
           ttlDays: sessionTtlDays,
           deviceLabel: String(body.deviceLabel ?? ''),
-          deviceType: body.deviceType === 'android' ? 'android' : 'desktop',
+          deviceType: authRecord.deviceType,
         });
         return sendJson(200, {
           sessionToken: session.token,
@@ -396,7 +424,10 @@ export function createVpsServer({
 
       if (req.method === 'POST' && url.pathname === '/api/auth/logout') {
         const token = extractBearerToken(req);
-        if (token) db.revokeSession(token);
+        if (token) {
+          db.revokeSession(token);
+          closeSseByTokenHash(hashToken(token));
+        }
         return sendJson(200, { ok: true });
       }
 
@@ -504,6 +535,10 @@ export function createVpsServer({
 
         // Stream SSE para atualizações em tempo real (< 1s) sem polling pesado
         if (req.method === 'GET' && url.pathname === '/api/events/stream') {
+          let bucket = sseClients.get(session.user.id);
+          if (bucket && bucket.size >= MAX_SSE_PER_USER) {
+            return sendJson(429, { error: 'Limite de conexões em tempo real simultâneas atingido.' });
+          }
           req.setTimeout(0);
           res.setTimeout(0);
           res.writeHead(200, {
@@ -513,12 +548,11 @@ export function createVpsServer({
             'X-Accel-Buffering': 'no',
           });
           const pcId = String(url.searchParams.get('pcId') ?? '').trim().slice(0, 100) || null;
-          let bucket = sseClients.get(session.user.id);
           if (!bucket) {
             bucket = new Set();
             sseClients.set(session.user.id, bucket);
           }
-          const client = { res, pcId, deviceType: session.deviceType, timer: null };
+          const client = { res, pcId, deviceType: session.deviceType, tokenHash: session.tokenHash, timer: null };
           bucket.add(client);
           res.write(`event: connected\ndata: ${JSON.stringify({ ok: true, deviceType: session.deviceType, pcId, at: new Date().toISOString() })}\n\n`);
           client.timer = setInterval(() => {
@@ -645,8 +679,12 @@ export function createVpsServer({
         if (req.method === 'DELETE' && url.pathname.startsWith('/api/devices/')) {
           const deviceId = safeDecodeParam(url.pathname.slice('/api/devices/'.length));
           if (!deviceId) return sendJson(400, { error: 'deviceId inválido.' });
+          if (session.deviceType === 'android' && session.pairedDevice?.deviceId !== deviceId) {
+            return sendJson(403, { error: 'Apenas o computador pode desconectar outros dispositivos.' });
+          }
           const revoked = db.revokePairedDevice(session.user.id, deviceId);
           if (!revoked) return sendJson(404, { error: 'Dispositivo não encontrado.' });
+          closeSseByTokenHash(revoked.sessionTokenHash);
           emitUserEvent(session.user.id, 'devices_updated', { action: 'revoked', deviceId });
           return sendJson(200, { ok: true, devices: db.listPairedDevices(session.user.id) });
         }
@@ -869,8 +907,10 @@ export function createVpsServer({
             if (targetEmail === session.user.email) {
               return sendJson(400, { error: 'Você não pode remover o próprio acesso de administrador.' });
             }
+            const targetUser = db.getUserByEmail(targetEmail);
             const removed = db.removeAllowedEmail(targetEmail);
             if (!removed) return sendJson(404, { error: 'E-mail não encontrado na lista.' });
+            if (targetUser) closeSseByUserId(targetUser.id);
             return sendJson(200, { ok: true, entries: db.listAllowedEmails() });
           }
         }

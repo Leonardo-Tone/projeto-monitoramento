@@ -7,6 +7,8 @@ import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,10 +19,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -28,6 +31,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -39,6 +43,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -48,6 +53,9 @@ import com.vigia.app.data.UpdateManifest
 import com.vigia.app.data.VigiaSettings
 import com.vigia.app.notifications.AlarmDispatcher
 import com.vigia.app.notifications.AlarmPayload
+import com.vigia.app.ui.theme.VigiaCard
+import com.vigia.app.ui.theme.VigiaPill
+import com.vigia.app.ui.theme.VigiaThemeColors
 import kotlin.math.roundToInt
 
 private val alarmEvents = listOf(
@@ -76,6 +84,7 @@ fun SettingsScreen(
     onLogout: () -> Unit,
 ) {
     val context = LocalContext.current
+    val colors = VigiaThemeColors.current
     var draft by remember(state.settings) { mutableStateOf(state.settings) }
     var intervalSlider by remember(state.monitoring.intervalSeconds) {
         mutableFloatStateOf(state.monitoring.intervalSeconds.coerceIn(15, 120).toFloat())
@@ -88,247 +97,288 @@ fun SettingsScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
+            .background(colors.surface)
             .verticalScroll(rememberScrollState())
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        Text("Configurações", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+        Text(
+            text = "Configurações",
+            style = MaterialTheme.typography.headlineSmall,
+            fontWeight = FontWeight.Bold,
+            color = colors.ink,
+        )
 
         // 1. Intervalo de monitoramento (15s a 2 min)
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Intervalo de monitoramento (Multi-PC)", fontWeight = FontWeight.SemiBold)
-                Text(
-                    text = "${intervalSlider.roundToInt()} segundos (mínimo 15 s · máximo 2 min)",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                Slider(
-                    value = intervalSlider,
-                    onValueChange = { intervalSlider = it },
-                    valueRange = 15f..120f,
-                    steps = 20,
-                )
-                OutlinedButton(onClick = { onUpdateInterval(intervalSlider.roundToInt()) }) {
-                    Text("Aplicar intervalo")
-                }
+        VigiaCard(modifier = Modifier.fillMaxWidth()) {
+            Text("Intervalo de monitoramento (Multi-PC)", fontWeight = FontWeight.SemiBold, color = colors.ink)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "${intervalSlider.roundToInt()} segundos (mínimo 15 s · máximo 2 min)",
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.secondary,
+            )
+            Slider(
+                value = intervalSlider,
+                onValueChange = { intervalSlider = it },
+                valueRange = 15f..120f,
+                steps = 20,
+                colors = SliderDefaults.colors(
+                    thumbColor = colors.accentFill,
+                    activeTrackColor = colors.accentFill,
+                ),
+            )
+            OutlinedButton(
+                onClick = { onUpdateInterval(intervalSlider.roundToInt()) },
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(1.dp, colors.line),
+            ) {
+                Text("Aplicar intervalo", color = colors.ink)
             }
         }
 
         // 2. Amazon: Disponibilidade e Pagamento
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Amazon Brasil", fontWeight = FontWeight.SemiBold)
-                SettingSwitchRow(
-                    label = "Apenas vendido e entregue pela Amazon",
-                    checked = draft.amazon.onlyAmazon,
-                    onCheckedChange = { draft = draft.copy(amazon = draft.amazon.copy(onlyAmazon = it)) },
-                )
-                SettingSwitchRow(
-                    label = "Ativar compra automática Amazon",
-                    checked = draft.amazon.purchase.enabled,
-                    onCheckedChange = {
-                        draft = draft.copy(amazon = draft.amazon.copy(purchase = draft.amazon.purchase.copy(enabled = it)))
-                    },
-                )
-                PaymentMethodSelector(
-                    current = draft.amazon.purchase.paymentMethod,
-                    options = listOf("pix" to "Pix (manual)", "credit_card" to "Cartão salvo (à vista)"),
-                    onSelect = { method ->
+        VigiaCard(modifier = Modifier.fillMaxWidth()) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                VigiaPill(text = "Amazon Brasil", backgroundColor = colors.raised, contentColor = colors.ink)
+            }
+            Spacer(Modifier.height(10.dp))
+            SettingSwitchRow(
+                label = "Apenas vendido e entregue pela Amazon",
+                checked = draft.amazon.onlyAmazon,
+                onCheckedChange = { draft = draft.copy(amazon = draft.amazon.copy(onlyAmazon = it)) },
+            )
+            SettingSwitchRow(
+                label = "Ativar compra automática Amazon",
+                checked = draft.amazon.purchase.enabled,
+                onCheckedChange = {
+                    draft = draft.copy(amazon = draft.amazon.copy(purchase = draft.amazon.purchase.copy(enabled = it)))
+                },
+            )
+            Spacer(Modifier.height(6.dp))
+            PaymentMethodSelector(
+                current = draft.amazon.purchase.paymentMethod,
+                options = listOf("pix" to "Pix (manual)", "credit_card" to "Cartão salvo (à vista)"),
+                onSelect = { method ->
+                    draft = draft.copy(
+                        amazon = draft.amazon.copy(
+                            purchase = draft.amazon.purchase.copy(
+                                paymentMethod = method,
+                                cardLastFour = if (method == "pix") null else draft.amazon.purchase.cardLastFour,
+                            ),
+                        ),
+                    )
+                },
+            )
+            if (draft.amazon.purchase.paymentMethod == "credit_card") {
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = draft.amazon.purchase.cardLastFour.orEmpty(),
+                    onValueChange = { v ->
                         draft = draft.copy(
                             amazon = draft.amazon.copy(
-                                purchase = draft.amazon.purchase.copy(
-                                    paymentMethod = method,
-                                    cardLastFour = if (method == "pix") null else draft.amazon.purchase.cardLastFour,
-                                ),
+                                purchase = draft.amazon.purchase.copy(cardLastFour = v.filter(Char::isDigit).take(4)),
                             ),
                         )
                     },
-                )
-                if (draft.amazon.purchase.paymentMethod == "credit_card") {
-                    OutlinedTextField(
-                        value = draft.amazon.purchase.cardLastFour.orEmpty(),
-                        onValueChange = { v ->
-                            draft = draft.copy(
-                                amazon = draft.amazon.copy(
-                                    purchase = draft.amazon.purchase.copy(cardLastFour = v.filter(Char::isDigit).take(4)),
-                                ),
-                            )
-                        },
-                        label = { Text("4 últimos dígitos do cartão salvo") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-                SettingSwitchRow(
-                    label = "Exigir frete grátis (Amazon)",
-                    checked = draft.amazon.purchase.freeShippingOnly,
-                    onCheckedChange = {
-                        draft = draft.copy(amazon = draft.amazon.copy(purchase = draft.amazon.purchase.copy(freeShippingOnly = it)))
-                    },
+                    label = { Text("4 últimos dígitos do cartão salvo") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    singleLine = true,
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
+            Spacer(Modifier.height(4.dp))
+            SettingSwitchRow(
+                label = "Exigir frete grátis (Amazon)",
+                checked = draft.amazon.purchase.freeShippingOnly,
+                onCheckedChange = {
+                    draft = draft.copy(amazon = draft.amazon.copy(purchase = draft.amazon.purchase.copy(freeShippingOnly = it)))
+                },
+            )
         }
 
         // 3. Mercado Livre: Disponibilidade e Pagamento
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Mercado Livre Brasil", fontWeight = FontWeight.SemiBold)
-                SettingSwitchRow(
-                    label = "Exigir reputação mínima do vendedor",
-                    checked = draft.ml.requireReputation,
-                    onCheckedChange = { draft = draft.copy(ml = draft.ml.copy(requireReputation = it)) },
-                )
-                SettingSwitchRow(
-                    label = "Exigir selo MercadoLíder",
-                    checked = draft.ml.requireLeader,
-                    onCheckedChange = { draft = draft.copy(ml = draft.ml.copy(requireLeader = it)) },
-                )
-                SettingSwitchRow(
-                    label = "Ativar compra automática Mercado Livre",
-                    checked = draft.ml.purchase.enabled,
-                    onCheckedChange = {
-                        draft = draft.copy(ml = draft.ml.copy(purchase = draft.ml.purchase.copy(enabled = it)))
-                    },
-                )
-                PaymentMethodSelector(
-                    current = draft.ml.purchase.paymentMethod,
-                    options = listOf(
-                        "pix" to "Pix (manual)",
-                        "credit_card" to "Cartão salvo (à vista)",
-                        "pix_with_discount" to "Pix c/ desconto, senão cartão",
-                    ),
-                    onSelect = { method ->
+        VigiaCard(modifier = Modifier.fillMaxWidth()) {
+            VigiaPill(text = "Mercado Livre Brasil", backgroundColor = colors.warningWash, contentColor = colors.warning)
+            Spacer(Modifier.height(10.dp))
+            SettingSwitchRow(
+                label = "Exigir reputação mínima do vendedor",
+                checked = draft.ml.requireReputation,
+                onCheckedChange = { draft = draft.copy(ml = draft.ml.copy(requireReputation = it)) },
+            )
+            SettingSwitchRow(
+                label = "Exigir selo MercadoLíder",
+                checked = draft.ml.requireLeader,
+                onCheckedChange = { draft = draft.copy(ml = draft.ml.copy(requireLeader = it)) },
+            )
+            SettingSwitchRow(
+                label = "Ativar compra automática Mercado Livre",
+                checked = draft.ml.purchase.enabled,
+                onCheckedChange = {
+                    draft = draft.copy(ml = draft.ml.copy(purchase = draft.ml.purchase.copy(enabled = it)))
+                },
+            )
+            Spacer(Modifier.height(6.dp))
+            PaymentMethodSelector(
+                current = draft.ml.purchase.paymentMethod,
+                options = listOf(
+                    "pix" to "Pix (manual)",
+                    "credit_card" to "Cartão salvo (à vista)",
+                    "pix_with_discount" to "Pix c/ desconto, senão cartão",
+                ),
+                onSelect = { method ->
+                    draft = draft.copy(
+                        ml = draft.ml.copy(
+                            purchase = draft.ml.purchase.copy(
+                                paymentMethod = method,
+                                cardLastFour = if (method == "pix") null else draft.ml.purchase.cardLastFour,
+                            ),
+                        ),
+                    )
+                },
+            )
+            if (draft.ml.purchase.paymentMethod != "pix") {
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = draft.ml.purchase.cardLastFour.orEmpty(),
+                    onValueChange = { v ->
                         draft = draft.copy(
                             ml = draft.ml.copy(
-                                purchase = draft.ml.purchase.copy(
-                                    paymentMethod = method,
-                                    cardLastFour = if (method == "pix") null else draft.ml.purchase.cardLastFour,
-                                ),
+                                purchase = draft.ml.purchase.copy(cardLastFour = v.filter(Char::isDigit).take(4)),
                             ),
                         )
                     },
-                )
-                if (draft.ml.purchase.paymentMethod != "pix") {
-                    OutlinedTextField(
-                        value = draft.ml.purchase.cardLastFour.orEmpty(),
-                        onValueChange = { v ->
-                            draft = draft.copy(
-                                ml = draft.ml.copy(
-                                    purchase = draft.ml.purchase.copy(cardLastFour = v.filter(Char::isDigit).take(4)),
-                                ),
-                            )
-                        },
-                        label = { Text("4 últimos dígitos do cartão salvo") },
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-                SettingSwitchRow(
-                    label = "Exigir frete grátis (Mercado Livre)",
-                    checked = draft.ml.purchase.freeShippingOnly,
-                    onCheckedChange = {
-                        draft = draft.copy(ml = draft.ml.copy(purchase = draft.ml.purchase.copy(freeShippingOnly = it)))
-                    },
+                    label = { Text("4 últimos dígitos do cartão salvo") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    singleLine = true,
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
                 )
             }
+            Spacer(Modifier.height(4.dp))
+            SettingSwitchRow(
+                label = "Exigir frete grátis (Mercado Livre)",
+                checked = draft.ml.purchase.freeShippingOnly,
+                onCheckedChange = {
+                    draft = draft.copy(ml = draft.ml.copy(purchase = draft.ml.purchase.copy(freeShippingOnly = it)))
+                },
+            )
         }
 
-        // 4. Níveis de Alarme (4 níveis por evento + teste do Alarme Extremo)
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Níveis de Notificação e Alarme", fontWeight = FontWeight.SemiBold)
-                alarmEvents.forEach { (eventKey, eventLabel) ->
-                    var expanded by remember { mutableStateOf(false) }
-                    val current = draft.notifications.levels[eventKey] ?: "normal"
-                    val currentLabel = alarmLevels.firstOrNull { it.first == current }?.second ?: current
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(eventLabel, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
-                        Box {
-                            TextButton(onClick = { expanded = true }) { Text(currentLabel) }
-                            DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                                alarmLevels.forEach { (lvl, lbl) ->
-                                    DropdownMenuItem(
-                                        text = { Text(lbl) },
-                                        onClick = {
-                                            val updatedLevels = draft.notifications.levels.toMutableMap()
-                                            updatedLevels[eventKey] = lvl
-                                            draft = draft.copy(notifications = draft.notifications.copy(levels = updatedLevels))
-                                            expanded = false
-                                        },
-                                    )
-                                }
+        // 4. Níveis de Alarme
+        VigiaCard(modifier = Modifier.fillMaxWidth()) {
+            Text("Níveis de Notificação e Alarme", fontWeight = FontWeight.SemiBold, color = colors.ink)
+            Spacer(Modifier.height(8.dp))
+            alarmEvents.forEach { (eventKey, eventLabel) ->
+                var expanded by remember { mutableStateOf(false) }
+                val current = draft.notifications.levels[eventKey] ?: "normal"
+                val currentLabel = alarmLevels.firstOrNull { it.first == current }?.second ?: current
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(eventLabel, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = colors.secondary)
+                    Box {
+                        TextButton(onClick = { expanded = true }) {
+                            Text(currentLabel, color = colors.accent, fontWeight = FontWeight.SemiBold)
+                        }
+                        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                            alarmLevels.forEach { (lvl, lbl) ->
+                                DropdownMenuItem(
+                                    text = { Text(lbl) },
+                                    onClick = {
+                                        val updatedLevels = draft.notifications.levels.toMutableMap()
+                                        updatedLevels[eventKey] = lvl
+                                        draft = draft.copy(notifications = draft.notifications.copy(levels = updatedLevels))
+                                        expanded = false
+                                    },
+                                )
                             }
                         }
                     }
                 }
-                HorizontalDivider()
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    OutlinedButton(
-                        onClick = {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            Spacer(Modifier.height(8.dp))
+            HorizontalDivider(color = colors.line)
+            Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(
+                    onClick = {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT).apply {
+                                        data = Uri.parse("package:${context.packageName}")
+                                    },
+                                )
                             }
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                                runCatching {
-                                    context.startActivity(
-                                        Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT).apply {
-                                            data = Uri.parse("package:${context.packageName}")
-                                        },
-                                    )
-                                }
-                            }
-                        },
-                        modifier = Modifier.weight(1f),
-                    ) { Text("Permissões") }
+                        }
+                    },
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, colors.line),
+                    modifier = Modifier.weight(1f),
+                ) { Text("Permissões", color = colors.ink) }
 
-                    OutlinedButton(
-                        onClick = {
-                            AlarmDispatcher.dispatch(
-                                context,
-                                AlarmPayload(
-                                    level = "extreme",
-                                    eventType = "TESTE",
-                                    title = "Vigia · Teste de Alarme Extremo",
-                                    body = "Este é o alerta nível chamada para ofertas críticas e PIX.",
-                                    productName = "Produto de Exemplo",
-                                ),
-                            )
-                        },
-                        modifier = Modifier.weight(1f),
-                    ) { Text("Testar Alarme") }
-                }
+                OutlinedButton(
+                    onClick = {
+                        AlarmDispatcher.dispatch(
+                            context,
+                            AlarmPayload(
+                                level = "extreme",
+                                eventType = "TESTE",
+                                title = "Vigia · Teste de Alarme Extremo",
+                                body = "Este é o alerta nível chamada para ofertas críticas e PIX.",
+                                productName = "Produto de Exemplo",
+                            ),
+                        )
+                    },
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, colors.accentFill),
+                    modifier = Modifier.weight(1f),
+                ) { Text("Testar Alarme", color = colors.accent) }
             }
         }
 
         Button(
             onClick = { onSaveSettings(draft) },
-            modifier = Modifier.fillMaxWidth().height(50.dp),
+            shape = RoundedCornerShape(8.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = colors.accentFill, contentColor = Color.White),
+            modifier = Modifier.fillMaxWidth().height(48.dp),
         ) {
-            Text("Salvar configurações na VPS")
+            Text("Salvar configurações", fontWeight = FontWeight.SemiBold)
         }
 
         // 5. Atualização de APK e Conta
-        Card(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Aplicativo & Conta", fontWeight = FontWeight.SemiBold)
-                Text(
-                    text = "Versão ${BuildConfig.VERSION_NAME} · ${state.user?.email.orEmpty()}",
-                    style = MaterialTheme.typography.bodySmall,
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = onCheckApkUpdate) { Text("Buscar atualização APK") }
-                    TextButton(onClick = onLogout) { Text("Sair da conta") }
-                }
-                state.availableUpdate?.let { manifest ->
-                    Button(onClick = { onInstallApk(manifest) }) {
-                        Text("Baixar e instalar v${manifest.version}")
-                    }
+        VigiaCard(modifier = Modifier.fillMaxWidth()) {
+            Text("Aplicativo & Conta", fontWeight = FontWeight.SemiBold, color = colors.ink)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "Vigia Android v${BuildConfig.VERSION_NAME} · ${state.user?.email.orEmpty()}",
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.muted,
+            )
+            Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = onCheckApkUpdate,
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, colors.line),
+                ) { Text("Buscar atualização", color = colors.ink) }
+                TextButton(onClick = onLogout) { Text("Sair da conta", color = colors.error) }
+            }
+            state.availableUpdate?.let { manifest ->
+                Spacer(Modifier.height(8.dp))
+                Button(
+                    onClick = { onInstallApk(manifest) },
+                    shape = RoundedCornerShape(8.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.green, contentColor = Color.White),
+                ) {
+                    Text("Baixar e instalar v${manifest.version}")
                 }
             }
         }
@@ -338,12 +388,13 @@ fun SettingsScreen(
 
 @Composable
 private fun SettingSwitchRow(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    val colors = VigiaThemeColors.current
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(label, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+        Text(label, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = colors.secondary)
         Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }
@@ -354,11 +405,17 @@ private fun PaymentMethodSelector(
     options: List<Pair<String, String>>,
     onSelect: (String) -> Unit,
 ) {
+    val colors = VigiaThemeColors.current
     var expanded by remember { mutableStateOf(false) }
     val label = options.firstOrNull { it.first == current }?.second ?: current
     Box {
-        OutlinedButton(onClick = { expanded = true }, modifier = Modifier.fillMaxWidth()) {
-            Text("Pagamento: $label")
+        OutlinedButton(
+            onClick = { expanded = true },
+            shape = RoundedCornerShape(8.dp),
+            border = BorderStroke(1.dp, colors.line),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Text("Pagamento: $label", color = colors.ink)
         }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             options.forEach { (value, text) ->

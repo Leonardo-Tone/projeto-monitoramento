@@ -20,7 +20,8 @@
         android:allowBackup="false"
         android:label="@string/app_name"
         android:supportsRtl="true"
-        android:theme="@style/Theme.Vigia">
+        android:theme="@style/Theme.Vigia"
+        android:usesCleartextTraffic="false">
 
         <activity
             android:name=".MainActivity"

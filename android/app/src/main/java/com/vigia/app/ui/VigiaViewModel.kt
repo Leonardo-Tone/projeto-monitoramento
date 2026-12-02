@@ -76,11 +76,19 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateVpsUrl(newUrl: String) {
         val cleaned = newUrl.trim().trimEnd('/')
-        if (cleaned.startsWith("https://") || cleaned.startsWith("http://127.0.0.1")) {
+        val uri = runCatching { java.net.URI(cleaned) }.getOrNull()
+        val valid = uri != null &&
+            uri.scheme.equals("https", ignoreCase = true) &&
+            !uri.host.isNullOrBlank() &&
+            uri.userInfo == null &&
+            uri.rawQuery == null &&
+            uri.rawFragment == null &&
+            (uri.rawPath.isNullOrEmpty() || uri.rawPath == "/")
+        if (valid) {
             sessionStore.vpsUrl = cleaned
             _uiState.update { it.copy(vpsUrl = cleaned, errorMessage = null) }
         } else {
-            _uiState.update { it.copy(errorMessage = "Informe uma URL HTTPS válida para o servidor VPS.") }
+            _uiState.update { it.copy(errorMessage = "Informe uma URL HTTPS válida (sem credenciais ou caminho extra).") }
         }
     }
 
@@ -101,7 +109,11 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(incomingShareUrl = null) }
     }
 
-    fun handleOAuthCallback(code: String) {
+    fun handleOAuthCallback(code: String, localState: String?) {
+        if (!sessionStore.consumeOAuthState(localState)) {
+            _uiState.update { it.copy(loading = false, errorMessage = "Sessão de login inválida ou expirada. Tente entrar novamente.") }
+            return
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(loading = true, errorMessage = null) }
             try {
@@ -378,18 +390,29 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun downloadAndInstallApk(manifest: UpdateManifest) {
-        val filename = manifest.filename ?: return
+        val filename = manifest.filename?.trim() ?: return
+        val expectedSha256 = manifest.sha256?.trim().orEmpty()
+        if (!Regex("^[a-zA-Z0-9._-]+\\.apk$").matches(filename)) {
+            _uiState.update { it.copy(errorMessage = "Nome de arquivo APK inválido.") }
+            return
+        }
+        if (!Regex("^[a-fA-F0-9]{64}$").matches(expectedSha256)) {
+            _uiState.update { it.copy(errorMessage = "Atualização bloqueada: checksum SHA-256 ausente ou inválido.") }
+            return
+        }
         viewModelScope.launch {
             _uiState.update { it.copy(loading = true, errorMessage = null) }
             try {
-                val target = File(getApplication<Application>().cacheDir, "updates/$filename")
+                val updatesDir = File(getApplication<Application>().cacheDir, "updates").apply { mkdirs() }
+                val target = File(updatesDir, filename)
+                if (!target.canonicalPath.startsWith(updatesDir.canonicalPath + File.separator)) {
+                    throw SecurityException("Caminho de destino inválido para o APK.")
+                }
                 api.downloadApk(filename, target)
-                if (!manifest.sha256.isNullOrBlank()) {
-                    val actual = ApkUpdater.sha256Hex(target)
-                    if (!actual.equals(manifest.sha256, ignoreCase = true)) {
-                        target.delete()
-                        throw IllegalStateException("Integridade do APK falhou (SHA-256 divergente).")
-                    }
+                val actual = ApkUpdater.sha256Hex(target)
+                if (!actual.equals(expectedSha256, ignoreCase = true)) {
+                    target.delete()
+                    throw IllegalStateException("Integridade do APK falhou (SHA-256 divergente).")
                 }
                 _uiState.update { it.copy(loading = false, statusMessage = "Abrindo instalador do APK…") }
                 ApkUpdater.launchInstaller(getApplication(), target)
