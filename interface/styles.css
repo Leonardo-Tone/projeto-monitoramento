@@ -1507,6 +1507,12 @@ body:has(dialog[open]) { overflow: hidden; }
   height: 220px;
   shape-rendering: crispEdges;
   background: #ffffff;
+  stroke: none;
+  stroke-width: 0;
+}
+.qr-svg * {
+  stroke: none;
+  stroke-width: 0;
 }
 .paired-devices-list {
   display: flex;

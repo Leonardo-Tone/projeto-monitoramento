@@ -342,10 +342,12 @@ function renderQrMatrix(matrix){
   svg.setAttribute('viewBox',`0 0 ${total} ${total}`);
   while(svg.firstChild)svg.removeChild(svg.firstChild);
   const ns='http://www.w3.org/2000/svg';
+  svg.setAttribute('stroke','none');
   const bg=document.createElementNS(ns,'rect');
   bg.setAttribute('width',String(total));
   bg.setAttribute('height',String(total));
   bg.setAttribute('fill','#ffffff');
+  bg.setAttribute('stroke','none');
   svg.appendChild(bg);
   let pathData='';
   for(let r=0;r<n;r++){
@@ -356,6 +358,7 @@ function renderQrMatrix(matrix){
   const path=document.createElementNS(ns,'path');
   path.setAttribute('d',pathData);
   path.setAttribute('fill','#111111');
+  path.setAttribute('stroke','none');
   svg.appendChild(path);
 }
 function renderPairedDevicesList(devices){

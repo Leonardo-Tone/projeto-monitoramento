@@ -248,7 +248,7 @@ function applyFormat(modules, mask) {
   for (let i = 9; i < 15; i++) modules[14 - i][8] = (bits >> (14 - i)) & 1;
 
   for (let i = 0; i < 8; i++) modules[8][size - 1 - i] = (bits >> i) & 1;
-  for (let i = 0; i < 7; i++) modules[size - 7 + i][8] = (bits >> (14 - i)) & 1;
+  for (let i = 0; i < 7; i++) modules[size - 1 - i][8] = (bits >> (14 - i)) & 1;
 }
 
 function maskBit(mask, r, c) {
