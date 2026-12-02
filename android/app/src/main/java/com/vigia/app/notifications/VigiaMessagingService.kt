@@ -14,11 +14,12 @@ class VigiaMessagingService : FirebaseMessagingService() {
 
     override fun onNewToken(token: String) {
         super.onNewToken(token)
-        val store = SessionStore(applicationContext)
-        store.fcmToken = token
-        if (store.sessionToken != null && store.paired) {
-            serviceScope.launch {
-                runCatching { VigiaApiClient(store).updateFcmToken(token) }
+        serviceScope.launch {
+            val store = SessionStore.getInstance(applicationContext)
+            store.ensureLoaded()
+            store.fcmToken = token
+            if (store.sessionToken != null && store.paired) {
+                runCatching { VigiaApiClient(applicationContext, store).updateFcmToken(token) }
             }
         }
     }

@@ -210,6 +210,9 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
         const profilesStatus=await collectProfilesStatus({projectRoot:root,dataDirectory,service});
         const hb=await authClient.sendPcHeartbeat({pcId,name:defaultPcName(),appVersion:currentVersion??appVersion,profilesStatus});
         if(hb?.schedule)service.setMonitoringSchedule(hb.schedule);
+        for(const p of service.registry.products){
+          if(p.lastCheckedAt||p.imageUrl||p.title)deltaBatcher?.queue(p);
+        }
         return hb;
       } catch {
         return null;

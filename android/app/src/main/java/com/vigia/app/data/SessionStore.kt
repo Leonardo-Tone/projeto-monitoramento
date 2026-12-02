@@ -6,16 +6,22 @@ import android.util.Base64
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
 import com.vigia.app.BuildConfig
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.security.MessageDigest
 import java.security.SecureRandom
 
-class SessionStore(context: Context) {
-    private val prefs: SharedPreferences = run {
-        val masterKey = MasterKey.Builder(context)
+/**
+ * Armazenamento criptografado com cache em memória (@Volatile) para evitar
+ * bloqueio de IPC do Android Keystore na Main Thread durante recomposições.
+ */
+class SessionStore private constructor(private val appContext: Context) {
+    private val prefs: SharedPreferences by lazy {
+        val masterKey = MasterKey.Builder(appContext)
             .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
             .build()
         EncryptedSharedPreferences.create(
-            context,
+            appContext,
             "vigia_secure_session",
             masterKey,
             EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
@@ -23,45 +29,102 @@ class SessionStore(context: Context) {
         )
     }
 
-    var vpsUrl: String
-        get() = prefs.getString(KEY_VPS_URL, null)?.trim()?.trimEnd('/')
+    @Volatile
+    private var initialized = false
+
+    @Volatile
+    private var cachedVpsUrl: String = BuildConfig.DEFAULT_VPS_URL
+
+    @Volatile
+    private var cachedSessionToken: String? = null
+
+    @Volatile
+    private var cachedUserEmail: String? = null
+
+    @Volatile
+    private var cachedUserName: String? = null
+
+    @Volatile
+    private var cachedPaired: Boolean = false
+
+    @Volatile
+    private var cachedFcmToken: String? = null
+
+    suspend fun ensureLoaded() = withContext(Dispatchers.IO) {
+        loadBlockingIfNeeded()
+    }
+
+    @Synchronized
+    private fun loadBlockingIfNeeded() {
+        if (initialized) return
+        cachedVpsUrl = prefs.getString(KEY_VPS_URL, null)?.trim()?.trimEnd('/')
             ?.takeIf { it.isNotEmpty() }
             ?: BuildConfig.DEFAULT_VPS_URL
+        cachedSessionToken = prefs.getString(KEY_SESSION_TOKEN, null)?.takeIf { it.isNotBlank() }
+        cachedUserEmail = prefs.getString(KEY_USER_EMAIL, null)
+        cachedUserName = prefs.getString(KEY_USER_NAME, null)
+        cachedPaired = prefs.getBoolean(KEY_PAIRED, false)
+        cachedFcmToken = prefs.getString(KEY_FCM_TOKEN, null)?.takeIf { it.isNotBlank() }
+        initialized = true
+    }
+
+    var vpsUrl: String
+        get() {
+            if (!initialized) return cachedVpsUrl
+            return cachedVpsUrl
+        }
         set(value) {
-            prefs.edit().putString(KEY_VPS_URL, value.trim().trimEnd('/')).apply()
+            val cleaned = value.trim().trimEnd('/')
+            cachedVpsUrl = cleaned
+            prefs.edit().putString(KEY_VPS_URL, cleaned).apply()
         }
 
     var sessionToken: String?
-        get() = prefs.getString(KEY_SESSION_TOKEN, null)?.takeIf { it.isNotBlank() }
+        get() {
+            loadBlockingIfNeeded()
+            return cachedSessionToken
+        }
         set(value) {
-            prefs.edit().putString(KEY_SESSION_TOKEN, value).apply()
+            cachedSessionToken = value?.takeIf { it.isNotBlank() }
+            prefs.edit().putString(KEY_SESSION_TOKEN, cachedSessionToken).apply()
         }
 
     var userEmail: String?
-        get() = prefs.getString(KEY_USER_EMAIL, null)
+        get() = cachedUserEmail
         set(value) {
+            cachedUserEmail = value
             prefs.edit().putString(KEY_USER_EMAIL, value).apply()
         }
 
     var userName: String?
-        get() = prefs.getString(KEY_USER_NAME, null)
+        get() = cachedUserName
         set(value) {
+            cachedUserName = value
             prefs.edit().putString(KEY_USER_NAME, value).apply()
         }
 
     var paired: Boolean
-        get() = prefs.getBoolean(KEY_PAIRED, false)
+        get() = cachedPaired
         set(value) {
+            cachedPaired = value
             prefs.edit().putBoolean(KEY_PAIRED, value).apply()
         }
 
     var fcmToken: String?
-        get() = prefs.getString(KEY_FCM_TOKEN, null)?.takeIf { it.isNotBlank() }
+        get() {
+            loadBlockingIfNeeded()
+            return cachedFcmToken
+        }
         set(value) {
-            prefs.edit().putString(KEY_FCM_TOKEN, value).apply()
+            cachedFcmToken = value?.takeIf { it.isNotBlank() }
+            prefs.edit().putString(KEY_FCM_TOKEN, cachedFcmToken).apply()
         }
 
     fun saveAuth(exchange: AuthExchangeResponse) {
+        cachedSessionToken = exchange.sessionToken
+        cachedUserEmail = exchange.user.email
+        cachedUserName = exchange.user.name
+        cachedPaired = exchange.paired
         prefs.edit()
             .putString(KEY_SESSION_TOKEN, exchange.sessionToken)
             .putString(KEY_USER_EMAIL, exchange.user.email)
@@ -71,6 +134,10 @@ class SessionStore(context: Context) {
     }
 
     fun clearSession() {
+        cachedSessionToken = null
+        cachedUserEmail = null
+        cachedUserName = null
+        cachedPaired = false
         prefs.edit()
             .remove(KEY_SESSION_TOKEN)
             .remove(KEY_USER_EMAIL)
@@ -82,6 +149,7 @@ class SessionStore(context: Context) {
     }
 
     fun issueOAuthState(ttlMs: Long = 5 * 60 * 1000L): String {
+        loadBlockingIfNeeded()
         val bytes = ByteArray(24)
         SecureRandom().nextBytes(bytes)
         val state = Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
@@ -93,6 +161,7 @@ class SessionStore(context: Context) {
     }
 
     fun consumeOAuthState(received: String?): Boolean {
+        loadBlockingIfNeeded()
         val expected = prefs.getString(KEY_OAUTH_STATE, null)
         val expiresAt = prefs.getLong(KEY_OAUTH_STATE_EXPIRES, 0L)
         prefs.edit()
@@ -108,6 +177,15 @@ class SessionStore(context: Context) {
     }
 
     companion object {
+        @Volatile
+        private var instance: SessionStore? = null
+
+        fun getInstance(context: Context): SessionStore {
+            return instance ?: synchronized(this) {
+                instance ?: SessionStore(context.applicationContext).also { instance = it }
+            }
+        }
+
         private const val KEY_VPS_URL = "vps_url"
         private const val KEY_SESSION_TOKEN = "session_token"
         private const val KEY_USER_EMAIL = "user_email"

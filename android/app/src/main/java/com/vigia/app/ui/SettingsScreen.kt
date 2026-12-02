@@ -7,6 +7,7 @@ import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -36,6 +37,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -48,11 +50,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.core.app.NotificationManagerCompat
 import com.vigia.app.BuildConfig
 import com.vigia.app.data.UpdateManifest
 import com.vigia.app.data.VigiaSettings
 import com.vigia.app.notifications.AlarmDispatcher
 import com.vigia.app.notifications.AlarmPayload
+import com.vigia.app.notifications.ExtremeAlarmService
 import com.vigia.app.ui.theme.VigiaCard
 import com.vigia.app.ui.theme.VigiaPill
 import com.vigia.app.ui.theme.VigiaThemeColors
@@ -81,18 +85,66 @@ fun SettingsScreen(
     onSaveSettings: (VigiaSettings) -> Unit,
     onCheckApkUpdate: () -> Unit,
     onInstallApk: (UpdateManifest) -> Unit,
+    onNotifyMessage: (String, Boolean) -> Unit,
     onLogout: () -> Unit,
 ) {
     val context = LocalContext.current
     val colors = VigiaThemeColors.current
+    val alarmRunning by ExtremeAlarmService.isRunning.collectAsState()
     var draft by remember(state.settings) { mutableStateOf(state.settings) }
     var intervalSlider by remember(state.monitoring.intervalSeconds) {
         mutableFloatStateOf(state.monitoring.intervalSeconds.coerceIn(15, 120).toFloat())
     }
+    var pendingTestLevel by remember { mutableStateOf<String?>(null) }
+
+    val triggerTestNotification = { level: String ->
+        val label = alarmLevels.firstOrNull { it.first == level }?.second ?: level
+        val dispatched = AlarmDispatcher.dispatch(
+            context,
+            AlarmPayload(
+                level = level,
+                eventType = "TESTE",
+                title = "Vigia · Teste ($label)",
+                body = when (level) {
+                    "normal" -> "Notificação simples — sai ao deslizar."
+                    "persistent" -> "Notificação fixa — toque em Dispensar na barra para fechar."
+                    "strong" -> "Alerta forte — vibração reforçada e destaque no topo."
+                    else -> "Alarme extremo nível chamada (para automaticamente em 35s ou ao tocar em Silenciar)."
+                },
+                productName = "Produto de Exemplo",
+            ),
+        )
+        if (dispatched) {
+            if (level != "extreme") {
+                onNotifyMessage("Notificação de teste ($label) enviada!", false)
+            }
+        } else {
+            onNotifyMessage("Permita as notificações do Android primeiro.", true)
+        }
+    }
 
     val notifPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
-    ) { }
+    ) { granted ->
+        val level = pendingTestLevel
+        pendingTestLevel = null
+        if (granted && level != null) {
+            triggerTestNotification(level)
+        } else if (!granted) {
+            onNotifyMessage("Permissão de notificação negada nas configurações do Android.", true)
+        }
+    }
+
+    val requestOrRunTest = { level: String ->
+        if (!NotificationManagerCompat.from(context).areNotificationsEnabled() &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+        ) {
+            pendingTestLevel = level
+            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            triggerTestNotification(level)
+        }
+    }
 
     Column(
         modifier = modifier
@@ -139,9 +191,7 @@ fun SettingsScreen(
 
         // 2. Amazon: Disponibilidade e Pagamento
         VigiaCard(modifier = Modifier.fillMaxWidth()) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                VigiaPill(text = "Amazon Brasil", backgroundColor = colors.raised, contentColor = colors.ink)
-            }
+            VigiaPill(text = "Amazon Brasil", backgroundColor = colors.raised, contentColor = colors.ink)
             Spacer(Modifier.height(10.dp))
             SettingSwitchRow(
                 label = "Apenas vendido e entregue pela Amazon",
@@ -170,8 +220,7 @@ fun SettingsScreen(
                     )
                 },
             )
-            if (draft.amazon.purchase.paymentMethod == "credit_card") {
-                Spacer(Modifier.height(8.dp))
+            AnimatedVisibility(visible = draft.amazon.purchase.paymentMethod == "credit_card") {
                 OutlinedTextField(
                     value = draft.amazon.purchase.cardLastFour.orEmpty(),
                     onValueChange = { v ->
@@ -185,7 +234,7 @@ fun SettingsScreen(
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     singleLine = true,
                     shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
                 )
             }
             Spacer(Modifier.height(4.dp))
@@ -238,8 +287,7 @@ fun SettingsScreen(
                     )
                 },
             )
-            if (draft.ml.purchase.paymentMethod != "pix") {
-                Spacer(Modifier.height(8.dp))
+            AnimatedVisibility(visible = draft.ml.purchase.paymentMethod != "pix") {
                 OutlinedTextField(
                     value = draft.ml.purchase.cardLastFour.orEmpty(),
                     onValueChange = { v ->
@@ -253,7 +301,7 @@ fun SettingsScreen(
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     singleLine = true,
                     shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
                 )
             }
             Spacer(Modifier.height(4.dp))
@@ -266,9 +314,9 @@ fun SettingsScreen(
             )
         }
 
-        // 4. Níveis de Alarme
+        // 4. Níveis de Alarme + Testador individual dos 4 níveis
         VigiaCard(modifier = Modifier.fillMaxWidth()) {
-            Text("Níveis de Notificação e Alarme", fontWeight = FontWeight.SemiBold, color = colors.ink)
+            Text("Níveis de Notificação por Evento", fontWeight = FontWeight.SemiBold, color = colors.ink)
             Spacer(Modifier.height(8.dp))
             alarmEvents.forEach { (eventKey, eventLabel) ->
                 var expanded by remember { mutableStateOf(false) }
@@ -300,47 +348,85 @@ fun SettingsScreen(
                     }
                 }
             }
+
             Spacer(Modifier.height(8.dp))
             HorizontalDivider(color = colors.line)
             Spacer(Modifier.height(10.dp))
+
+            Text("Testar cada nível de notificação", fontWeight = FontWeight.SemiBold, color = colors.ink)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "Toque em qualquer nível abaixo para validar som, vibração e comportamento no seu celular.",
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.muted,
+            )
+            Spacer(Modifier.height(10.dp))
+
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 OutlinedButton(
-                    onClick = {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                        }
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                            runCatching {
-                                context.startActivity(
-                                    Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT).apply {
-                                        data = Uri.parse("package:${context.packageName}")
-                                    },
-                                )
-                            }
-                        }
-                    },
+                    onClick = { requestOrRunTest("normal") },
                     shape = RoundedCornerShape(8.dp),
                     border = BorderStroke(1.dp, colors.line),
                     modifier = Modifier.weight(1f),
-                ) { Text("Permissões", color = colors.ink) }
+                ) { Text("Normal", color = colors.ink) }
+
+                OutlinedButton(
+                    onClick = { requestOrRunTest("persistent") },
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, colors.line),
+                    modifier = Modifier.weight(1f),
+                ) { Text("Persistente", color = colors.ink) }
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                OutlinedButton(
+                    onClick = { requestOrRunTest("strong") },
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(1.dp, colors.warning),
+                    modifier = Modifier.weight(1f),
+                ) { Text("Forte", color = colors.warning) }
 
                 OutlinedButton(
                     onClick = {
-                        AlarmDispatcher.dispatch(
-                            context,
-                            AlarmPayload(
-                                level = "extreme",
-                                eventType = "TESTE",
-                                title = "Vigia · Teste de Alarme Extremo",
-                                body = "Este é o alerta nível chamada para ofertas críticas e PIX.",
-                                productName = "Produto de Exemplo",
-                            ),
-                        )
+                        if (alarmRunning) {
+                            AlarmDispatcher.stopExtremeAlarm(context)
+                        } else {
+                            requestOrRunTest("extreme")
+                        }
                     },
                     shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, colors.accentFill),
+                    border = BorderStroke(1.dp, if (alarmRunning) colors.error else colors.accentFill),
                     modifier = Modifier.weight(1f),
-                ) { Text("Testar Alarme", color = colors.accent) }
+                ) {
+                    Text(
+                        text = if (alarmRunning) "Silenciar" else "Extremo",
+                        color = if (alarmRunning) colors.error else colors.accent,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+            OutlinedButton(
+                onClick = {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        runCatching {
+                            context.startActivity(
+                                Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT).apply {
+                                    data = Uri.parse("package:${context.packageName}")
+                                },
+                            )
+                        }
+                    }
+                },
+                shape = RoundedCornerShape(8.dp),
+                border = BorderStroke(1.dp, colors.line),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("Revisar permissões do Android (Tela Cheia / Notificações)", color = colors.secondary)
             }
         }
 
@@ -371,14 +457,16 @@ fun SettingsScreen(
                 ) { Text("Buscar atualização", color = colors.ink) }
                 TextButton(onClick = onLogout) { Text("Sair da conta", color = colors.error) }
             }
-            state.availableUpdate?.let { manifest ->
-                Spacer(Modifier.height(8.dp))
-                Button(
-                    onClick = { onInstallApk(manifest) },
-                    shape = RoundedCornerShape(8.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = colors.green, contentColor = Color.White),
-                ) {
-                    Text("Baixar e instalar v${manifest.version}")
+            AnimatedVisibility(visible = state.availableUpdate != null) {
+                state.availableUpdate?.let { manifest ->
+                    Button(
+                        onClick = { onInstallApk(manifest) },
+                        shape = RoundedCornerShape(8.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = colors.green, contentColor = Color.White),
+                        modifier = Modifier.padding(top = 8.dp),
+                    ) {
+                        Text("Baixar e instalar v${manifest.version}")
+                    }
                 }
             }
         }

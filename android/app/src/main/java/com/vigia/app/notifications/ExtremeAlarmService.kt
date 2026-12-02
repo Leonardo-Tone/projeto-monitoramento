@@ -7,19 +7,33 @@ import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.media.RingtoneManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import androidx.core.app.NotificationCompat
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 class ExtremeAlarmService : Service() {
     private var mediaPlayer: MediaPlayer? = null
     private var vibrator: Vibrator? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val autoStopRunnable = Runnable {
+        stopAlarmAndSelf()
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) {
+            stopAlarmAndSelf()
+            return START_NOT_STICKY
+        }
+
         NotificationChannels.ensureCreated(this)
 
         val title = intent?.getStringExtra(AlarmDispatcher.EXTRA_TITLE).orEmpty().ifBlank { "Vigia · Alarme Extremo" }
@@ -30,7 +44,7 @@ class ExtremeAlarmService : Service() {
         val eventType = intent?.getStringExtra(AlarmDispatcher.EXTRA_EVENT_TYPE).orEmpty()
 
         val fullScreenIntent = Intent(this, FullScreenAlarmActivity::class.java).apply {
-            this.flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            this.flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(AlarmDispatcher.EXTRA_TITLE, title)
             putExtra(AlarmDispatcher.EXTRA_BODY, body)
             putExtra(AlarmDispatcher.EXTRA_PRODUCT_NAME, productName)
@@ -58,17 +72,25 @@ class ExtremeAlarmService : Service() {
         val notification = NotificationCompat.Builder(this, NotificationChannels.CHANNEL_EXTREME)
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
             .setContentTitle(title)
-            .setContentText(body.ifBlank { productName.ifBlank { "Toque para abrir o alerta" } })
+            .setContentText(body.ifBlank { productName.ifBlank { "Toque para silenciar o alerta" } })
             .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setOngoing(true)
+            .setAutoCancel(true)
+            .setTimeoutAfter(MAX_ALARM_DURATION_MS)
             .setFullScreenIntent(fullScreenPending, true)
             .setContentIntent(fullScreenPending)
             .addAction(0, "Silenciar alarme", stopPending)
             .build()
 
         startForeground(FOREGROUND_NOTIFICATION_ID, notification)
+        _isRunning.value = true
         startAlarmAudioAndVibration()
+
+        // Trava de segurança absoluta: nunca toca por mais de 35 segundos seguidos
+        mainHandler.removeCallbacks(autoStopRunnable)
+        mainHandler.postDelayed(autoStopRunnable, MAX_ALARM_DURATION_MS)
+
         return START_NOT_STICKY
     }
 
@@ -97,18 +119,28 @@ class ExtremeAlarmService : Service() {
                 @Suppress("DEPRECATION")
                 getSystemService(VIBRATOR_SERVICE) as? Vibrator
             }
-            val pattern = longArrayOf(0, 700, 350, 700, 350)
+            val pattern = longArrayOf(0, 650, 350, 650, 350)
             vibrator?.vibrate(VibrationEffect.createWaveform(pattern, 0))
         }
     }
 
     private fun stopAlarmAudioAndVibration() {
+        mainHandler.removeCallbacks(autoStopRunnable)
         runCatching {
-            mediaPlayer?.stop()
-            mediaPlayer?.release()
+            mediaPlayer?.let { mp ->
+                if (mp.isPlaying) mp.stop()
+                mp.release()
+            }
         }
         mediaPlayer = null
         runCatching { vibrator?.cancel() }
+        _isRunning.value = false
+    }
+
+    private fun stopAlarmAndSelf() {
+        stopAlarmAudioAndVibration()
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        stopSelf()
     }
 
     override fun onDestroy() {
@@ -118,5 +150,10 @@ class ExtremeAlarmService : Service() {
 
     companion object {
         const val FOREGROUND_NOTIFICATION_ID = 9901
+        const val ACTION_STOP = "com.vigia.app.EXTREME_ALARM_STOP"
+        const val MAX_ALARM_DURATION_MS = 35_000L
+
+        private val _isRunning = MutableStateFlow(false)
+        val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
     }
 }

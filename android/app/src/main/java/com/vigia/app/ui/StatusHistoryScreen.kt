@@ -69,7 +69,7 @@ fun StatusHistoryScreen(
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        item {
+        item(key = "pcs_header") {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -88,7 +88,7 @@ fun StatusHistoryScreen(
         }
 
         if (state.pcs.isEmpty()) {
-            item {
+            item(key = "pcs_empty") {
                 VigiaCard(modifier = Modifier.fillMaxWidth()) {
                     Text(
                         text = "Nenhum computador reportou status ainda.",
@@ -99,7 +99,7 @@ fun StatusHistoryScreen(
             }
         } else {
             items(state.pcs, key = { it.pcId }) { pc ->
-                VigiaCard(modifier = Modifier.fillMaxWidth()) {
+                VigiaCard(modifier = Modifier.fillMaxWidth().animateItem()) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -143,19 +143,19 @@ fun StatusHistoryScreen(
             }
         }
 
-        item {
+        item(key = "purchases_header") {
             Spacer(Modifier.height(4.dp))
             Text("Compras Recentes", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = colors.ink)
         }
 
         if (state.recentPurchases.isEmpty()) {
-            item {
+            item(key = "purchases_empty") {
                 Text("Nenhuma compra registrada.", style = MaterialTheme.typography.bodySmall, color = colors.muted)
             }
         } else {
             items(state.recentPurchases, key = { it.claimId }) { claim ->
                 val pixCode = claim.details?.get("pixCode")?.jsonPrimitive?.contentOrNull.orEmpty()
-                VigiaCard(modifier = Modifier.fillMaxWidth()) {
+                VigiaCard(modifier = Modifier.fillMaxWidth().animateItem()) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -192,18 +192,18 @@ fun StatusHistoryScreen(
             }
         }
 
-        item {
+        item(key = "events_header") {
             Spacer(Modifier.height(4.dp))
             Text("Alertas Recentes", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = colors.ink)
         }
 
         if (state.recentEvents.isEmpty()) {
-            item {
+            item(key = "events_empty") {
                 Text("Nenhum alerta recente.", style = MaterialTheme.typography.bodySmall, color = colors.muted)
             }
         } else {
             items(state.recentEvents, key = { it.eventId }) { ev ->
-                VigiaCard(modifier = Modifier.fillMaxWidth()) {
+                VigiaCard(modifier = Modifier.fillMaxWidth().animateItem()) {
                     Text(ev.eventType, fontWeight = FontWeight.SemiBold, color = colors.ink)
                     Text(ev.createdAt, style = MaterialTheme.typography.bodySmall, color = colors.muted)
                 }

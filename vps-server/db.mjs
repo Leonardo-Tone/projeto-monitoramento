@@ -175,6 +175,12 @@ export function openDatabase(dbPath) {
   } catch {
     // Coluna já existe
   }
+  try {
+    db.exec("ALTER TABLE product_runtime_state ADD COLUMN title TEXT");
+  } catch {}
+  try {
+    db.exec("ALTER TABLE product_runtime_state ADD COLUMN image_url TEXT");
+  } catch {}
 
   const nowIso = () => new Date().toISOString();
 
@@ -738,17 +744,19 @@ export function openDatabase(dbPath) {
       db.exec('BEGIN IMMEDIATE');
       try {
         const selectStmt = db.prepare(`
-          SELECT product_id AS productId, price, available, eligible, seller, delivery, freight, error, observation, last_checked_at AS lastCheckedAt
+          SELECT product_id AS productId, title, image_url AS imageUrl, price, available, eligible, seller, delivery, freight, error, observation, last_checked_at AS lastCheckedAt
           FROM product_runtime_state
           WHERE user_id = ? AND product_id = ?
         `);
         const upsertStmt = db.prepare(`
           INSERT INTO product_runtime_state (
-            user_id, product_id, price, available, eligible, seller, delivery, freight,
+            user_id, product_id, title, image_url, price, available, eligible, seller, delivery, freight,
             error, observation, last_checked_at, reported_by_pc_id, updated_at
           )
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT(user_id, product_id) DO UPDATE SET
+            title = excluded.title,
+            image_url = excluded.image_url,
             price = excluded.price,
             available = excluded.available,
             eligible = excluded.eligible,
@@ -766,8 +774,14 @@ export function openDatabase(dbPath) {
           const productId = String(item?.productId ?? '').trim().slice(0, 100);
           if (!productId) continue;
           const prev = selectStmt.get(userId, productId) ?? {};
+          const sanitizeImage = (raw) => {
+            if (typeof raw !== 'string' || !raw.startsWith('https://')) return null;
+            return raw.slice(0, 1000);
+          };
           const next = {
             productId,
+            title: 'title' in item ? (item.title === null ? null : String(item.title).slice(0, 300)) : (prev.title ?? null),
+            imageUrl: 'imageUrl' in item ? sanitizeImage(item.imageUrl) : (prev.imageUrl ?? null),
             price: 'price' in item ? (item.price === null ? null : Number(item.price)) : (prev.price ?? null),
             available: 'available' in item ? (item.available === null ? null : (item.available ? 1 : 0)) : (prev.available ?? null),
             eligible: 'eligible' in item ? (item.eligible === null ? null : (item.eligible ? 1 : 0)) : (prev.eligible ?? null),
@@ -782,7 +796,7 @@ export function openDatabase(dbPath) {
           if (next.freight !== null && !Number.isFinite(next.freight)) next.freight = null;
 
           upsertStmt.run(
-            userId, productId, next.price, next.available, next.eligible, next.seller,
+            userId, productId, next.title, next.imageUrl, next.price, next.available, next.eligible, next.seller,
             next.delivery, next.freight, next.error, next.observation, next.lastCheckedAt, safePcId, now
           );
           updated.push({
@@ -803,7 +817,7 @@ export function openDatabase(dbPath) {
 
     getRuntimeState(userId) {
       return db.prepare(`
-        SELECT product_id AS productId, price, available, eligible, seller, delivery, freight,
+        SELECT product_id AS productId, title, image_url AS imageUrl, price, available, eligible, seller, delivery, freight,
                error, observation, last_checked_at AS lastCheckedAt, reported_by_pc_id AS reportedByPcId, updated_at AS updatedAt
         FROM product_runtime_state
         WHERE user_id = ?

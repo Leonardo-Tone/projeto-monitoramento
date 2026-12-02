@@ -5,12 +5,32 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.Inventory2
+import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
@@ -29,8 +49,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.vigia.app.notifications.AlarmDispatcher
+import com.vigia.app.notifications.ExtremeAlarmService
 import com.vigia.app.ui.LoginScreen
 import com.vigia.app.ui.ProductsScreen
 import com.vigia.app.ui.QrPairingScreen
@@ -82,9 +108,13 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private enum class RootScreen { INIT, LOGIN, PAIRING, MAIN }
+
 @Composable
 private fun VigiaRoot(viewModel: VigiaViewModel) {
+    val context = LocalContext.current
     val state by viewModel.uiState.collectAsState()
+    val alarmRunning by ExtremeAlarmService.isRunning.collectAsState()
     val colors = VigiaThemeColors.current
     val snackbarHostState = remember { SnackbarHostState() }
     var selectedTab by remember { mutableIntStateOf(0) }
@@ -97,107 +127,163 @@ private fun VigiaRoot(viewModel: VigiaViewModel) {
         }
     }
 
-    if (!state.authenticated) {
-        Surface(color = colors.surface) {
-            LoginScreen(
-                vpsUrl = state.vpsUrl,
-                loading = state.loading,
-                errorMessage = state.errorMessage,
-                onUpdateVpsUrl = viewModel::updateVpsUrl,
-                onLoginClick = { viewModel.api.buildGoogleLoginUrl() },
-            )
-        }
-        return
+    val rootScreen = when {
+        state.initializing -> RootScreen.INIT
+        !state.authenticated -> RootScreen.LOGIN
+        !state.paired -> RootScreen.PAIRING
+        else -> RootScreen.MAIN
     }
 
-    if (!state.paired) {
-        Surface(color = colors.surface) {
-            QrPairingScreen(
-                userEmail = state.user?.email.orEmpty(),
-                loading = state.loading,
-                errorMessage = state.errorMessage,
-                onQrScanned = viewModel::pairWithQrRaw,
-                onLogout = viewModel::logout,
-            )
-        }
-        return
-    }
-
-    val navItemColors = NavigationBarItemDefaults.colors(
-        selectedIconColor = colors.accent,
-        selectedTextColor = colors.accent,
-        indicatorColor = colors.accentWash,
-        unselectedIconColor = colors.muted,
-        unselectedTextColor = colors.muted,
-    )
-
-    Scaffold(
-        containerColor = colors.surface,
-        snackbarHost = {
-            SnackbarHost(snackbarHostState) { data ->
-                Snackbar(
-                    snackbarData = data,
-                    containerColor = colors.ink,
-                    contentColor = colors.paper,
+    Column(modifier = Modifier.fillMaxSize().background(colors.surface)) {
+        // Barra global de emergência sempre visível enquanto o Alarme Extremo estiver tocando
+        AnimatedVisibility(
+            visible = alarmRunning,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.error)
+                    .statusBarsPadding()
+                    .clickable { AlarmDispatcher.stopExtremeAlarm(context) }
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                Icon(Icons.Default.NotificationsOff, contentDescription = null, tint = Color.White)
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "Alarme tocando — toque aqui para silenciar",
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
                 )
             }
-        },
-        bottomBar = {
-            Column {
-                HorizontalDivider(thickness = 1.dp, color = colors.line)
-                NavigationBar(
-                    containerColor = colors.navBar,
-                    tonalElevation = 0.dp,
-                ) {
-                    NavigationBarItem(
-                        selected = selectedTab == 0,
-                        onClick = { selectedTab = 0 },
-                        icon = { Icon(Icons.Default.Inventory2, contentDescription = "Produtos") },
-                        label = { Text("Produtos") },
-                        colors = navItemColors,
+        }
+
+        AnimatedContent(
+            targetState = rootScreen,
+            transitionSpec = {
+                fadeIn(tween(180)) togetherWith fadeOut(tween(130))
+            },
+            label = "root_transition",
+            modifier = Modifier.weight(1f),
+        ) { screen ->
+            when (screen) {
+                RootScreen.INIT -> {
+                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(color = colors.accentFill)
+                    }
+                }
+                RootScreen.LOGIN -> {
+                    Surface(color = colors.surface) {
+                        LoginScreen(
+                            vpsUrl = state.vpsUrl,
+                            loading = state.loading,
+                            errorMessage = state.errorMessage,
+                            onUpdateVpsUrl = viewModel::updateVpsUrl,
+                            onLoginClick = { viewModel.api.buildGoogleLoginUrl() },
+                        )
+                    }
+                }
+                RootScreen.PAIRING -> {
+                    Surface(color = colors.surface) {
+                        QrPairingScreen(
+                            userEmail = state.user?.email.orEmpty(),
+                            loading = state.loading,
+                            errorMessage = state.errorMessage,
+                            onQrScanned = viewModel::pairWithQrRaw,
+                            onLogout = viewModel::logout,
+                        )
+                    }
+                }
+                RootScreen.MAIN -> {
+                    val navItemColors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = colors.accent,
+                        selectedTextColor = colors.accent,
+                        indicatorColor = colors.accentWash,
+                        unselectedIconColor = colors.muted,
+                        unselectedTextColor = colors.muted,
                     )
-                    NavigationBarItem(
-                        selected = selectedTab == 1,
-                        onClick = { selectedTab = 1 },
-                        icon = { Icon(Icons.Default.Devices, contentDescription = "Status") },
-                        label = { Text("PCs & Histórico") },
-                        colors = navItemColors,
-                    )
-                    NavigationBarItem(
-                        selected = selectedTab == 2,
-                        onClick = { selectedTab = 2 },
-                        icon = { Icon(Icons.Default.Settings, contentDescription = "Configurações") },
-                        label = { Text("Configurações") },
-                        colors = navItemColors,
-                    )
+
+                    Scaffold(
+                        containerColor = colors.surface,
+                        snackbarHost = {
+                            SnackbarHost(snackbarHostState) { data ->
+                                Snackbar(
+                                    snackbarData = data,
+                                    containerColor = colors.ink,
+                                    contentColor = colors.paper,
+                                )
+                            }
+                        },
+                        bottomBar = {
+                            Column {
+                                HorizontalDivider(thickness = 1.dp, color = colors.line)
+                                NavigationBar(
+                                    containerColor = colors.navBar,
+                                    tonalElevation = 0.dp,
+                                ) {
+                                    NavigationBarItem(
+                                        selected = selectedTab == 0,
+                                        onClick = { selectedTab = 0 },
+                                        icon = { Icon(Icons.Default.Inventory2, contentDescription = "Produtos") },
+                                        label = { Text("Produtos") },
+                                        colors = navItemColors,
+                                    )
+                                    NavigationBarItem(
+                                        selected = selectedTab == 1,
+                                        onClick = { selectedTab = 1 },
+                                        icon = { Icon(Icons.Default.Devices, contentDescription = "Status") },
+                                        label = { Text("PCs & Histórico") },
+                                        colors = navItemColors,
+                                    )
+                                    NavigationBarItem(
+                                        selected = selectedTab == 2,
+                                        onClick = { selectedTab = 2 },
+                                        icon = { Icon(Icons.Default.Settings, contentDescription = "Configurações") },
+                                        label = { Text("Configurações") },
+                                        colors = navItemColors,
+                                    )
+                                }
+                            }
+                        },
+                    ) { innerPadding ->
+                        AnimatedContent(
+                            targetState = selectedTab,
+                            transitionSpec = {
+                                fadeIn(tween(160)) togetherWith fadeOut(tween(110))
+                            },
+                            label = "tab_transition",
+                            modifier = Modifier.padding(innerPadding),
+                        ) { tab ->
+                            when (tab) {
+                                0 -> ProductsScreen(
+                                    state = state,
+                                    onToggleMonitoring = viewModel::toggleMonitoring,
+                                    onRefresh = viewModel::refreshAll,
+                                    onSaveProduct = viewModel::upsertProduct,
+                                    onRemoveProduct = viewModel::removeProduct,
+                                    onConsumeShareUrl = viewModel::consumeIncomingShareUrl,
+                                )
+                                1 -> StatusHistoryScreen(
+                                    state = state,
+                                    onRefresh = viewModel::refreshAll,
+                                )
+                                else -> SettingsScreen(
+                                    state = state,
+                                    onUpdateInterval = viewModel::updateMonitoringInterval,
+                                    onSaveSettings = viewModel::saveSettings,
+                                    onCheckApkUpdate = viewModel::checkForApkUpdate,
+                                    onInstallApk = viewModel::downloadAndInstallApk,
+                                    onNotifyMessage = viewModel::notifyMessage,
+                                    onLogout = viewModel::logout,
+                                )
+                            }
+                        }
+                    }
                 }
             }
-        },
-    ) { innerPadding ->
-        when (selectedTab) {
-            0 -> ProductsScreen(
-                state = state,
-                modifier = Modifier.padding(innerPadding),
-                onToggleMonitoring = viewModel::toggleMonitoring,
-                onRefresh = viewModel::refreshAll,
-                onSaveProduct = viewModel::upsertProduct,
-                onRemoveProduct = viewModel::removeProduct,
-                onConsumeShareUrl = viewModel::consumeIncomingShareUrl,
-            )
-            1 -> StatusHistoryScreen(
-                state = state,
-                modifier = Modifier.padding(innerPadding),
-                onRefresh = viewModel::refreshAll,
-            )
-            else -> SettingsScreen(
-                state = state,
-                modifier = Modifier.padding(innerPadding),
-                onUpdateInterval = viewModel::updateMonitoringInterval,
-                onSaveSettings = viewModel::saveSettings,
-                onCheckApkUpdate = viewModel::checkForApkUpdate,
-                onInstallApk = viewModel::downloadAndInstallApk,
-                onLogout = viewModel::logout,
-            )
         }
     }
 }

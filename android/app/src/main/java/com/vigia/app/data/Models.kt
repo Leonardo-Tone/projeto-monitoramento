@@ -1,9 +1,10 @@
 package com.vigia.app.data
 
-import kotlinx.serialization.SerialName
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonObject
 
+@Immutable
 @Serializable
 data class UserProfile(
     val id: String = "",
@@ -52,6 +53,7 @@ data class PairResponse(
     val device: PairedDevice? = null,
 )
 
+@Immutable
 @Serializable
 data class ProductItem(
     val id: String,
@@ -68,6 +70,7 @@ data class ProductItem(
     val notificationLevel: String = "inherit",
 )
 
+@Immutable
 @Serializable
 data class PurchaseSettings(
     val enabled: Boolean = false,
@@ -78,12 +81,14 @@ data class PurchaseSettings(
     val cardLastFour: String? = null,
 )
 
+@Immutable
 @Serializable
 data class AmazonSettings(
     val onlyAmazon: Boolean = false,
     val purchase: PurchaseSettings = PurchaseSettings(),
 )
 
+@Immutable
 @Serializable
 data class MlSettings(
     val requireReputation: Boolean = false,
@@ -94,11 +99,13 @@ data class MlSettings(
     val purchase: PurchaseSettings = PurchaseSettings(),
 )
 
+@Immutable
 @Serializable
 data class MonitoringSettings(
     val intervalSeconds: Int = 30,
 )
 
+@Immutable
 @Serializable
 data class NotificationsSettings(
     val levels: Map<String, String> = mapOf(
@@ -110,6 +117,7 @@ data class NotificationsSettings(
     ),
 )
 
+@Immutable
 @Serializable
 data class VigiaSettings(
     val amazon: AmazonSettings = AmazonSettings(),
@@ -134,9 +142,12 @@ data class SaveUserDataResponse(
     val updatedAt: String? = null,
 )
 
+@Immutable
 @Serializable
 data class RuntimeProductState(
     val productId: String,
+    val title: String? = null,
+    val imageUrl: String? = null,
     val price: Double? = null,
     val available: Boolean? = null,
     val eligible: Boolean? = null,
@@ -151,6 +162,18 @@ data class RuntimeProductState(
 )
 
 @Serializable
+data class SseRuntimeUpdatedEvent(
+    val pcId: String = "",
+    val deltas: List<RuntimeProductState> = emptyList(),
+)
+
+@Serializable
+data class SsePcsUpdatedEvent(
+    val pcs: List<PcDevice> = emptyList(),
+)
+
+@Immutable
+@Serializable
 data class PcDevice(
     val pcId: String,
     val name: String = "",
@@ -160,6 +183,7 @@ data class PcDevice(
     val lastSeenAt: String? = null,
 )
 
+@Immutable
 @Serializable
 data class MonitoringSlot(
     val pcId: String,
@@ -168,6 +192,7 @@ data class MonitoringSlot(
     val offsetMs: Long = 0,
 )
 
+@Immutable
 @Serializable
 data class MonitoringSchedule(
     val running: Boolean = false,
@@ -179,6 +204,7 @@ data class MonitoringSchedule(
     val slots: List<MonitoringSlot> = emptyList(),
 )
 
+@Immutable
 @Serializable
 data class NotificationEventItem(
     val eventId: String,
@@ -188,6 +214,7 @@ data class NotificationEventItem(
     val payload: JsonObject? = null,
 )
 
+@Immutable
 @Serializable
 data class PurchaseClaimItem(
     val claimId: String,
@@ -208,6 +235,7 @@ data class RuntimeStateResponse(
     val recentPurchases: List<PurchaseClaimItem> = emptyList(),
 )
 
+@Immutable
 @Serializable
 data class UpdateManifest(
     val available: Boolean = false,

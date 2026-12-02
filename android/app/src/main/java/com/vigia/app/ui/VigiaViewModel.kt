@@ -1,6 +1,7 @@
 package com.vigia.app.ui
 
 import android.app.Application
+import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.firebase.messaging.FirebaseMessaging
@@ -15,12 +16,16 @@ import com.vigia.app.data.PurchaseClaimItem
 import com.vigia.app.data.QrPayload
 import com.vigia.app.data.RuntimeProductState
 import com.vigia.app.data.SessionStore
+import com.vigia.app.data.SsePcsUpdatedEvent
+import com.vigia.app.data.SseRuntimeUpdatedEvent
 import com.vigia.app.data.StoreDetector
 import com.vigia.app.data.UpdateManifest
 import com.vigia.app.data.UserProfile
 import com.vigia.app.data.VigiaApiClient
 import com.vigia.app.data.VigiaSettings
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -31,7 +36,9 @@ import okhttp3.Call
 import java.io.File
 import java.util.UUID
 
+@Immutable
 data class VigiaUiState(
+    val initializing: Boolean = true,
     val loading: Boolean = false,
     val vpsUrl: String = BuildConfig.DEFAULT_VPS_URL,
     val authenticated: Boolean = false,
@@ -52,25 +59,35 @@ data class VigiaUiState(
 )
 
 class VigiaViewModel(application: Application) : AndroidViewModel(application) {
-    private val sessionStore = SessionStore(application)
-    val api = VigiaApiClient(sessionStore)
+    private val sessionStore = SessionStore.getInstance(application)
+    val api = VigiaApiClient(application, sessionStore)
 
-    private val _uiState = MutableStateFlow(
-        VigiaUiState(
-            vpsUrl = sessionStore.vpsUrl,
-            authenticated = sessionStore.sessionToken != null,
-            paired = sessionStore.paired,
-            user = sessionStore.userEmail?.let { UserProfile(email = it, name = sessionStore.userName.orEmpty()) },
-        ),
-    )
+    private val _uiState = MutableStateFlow(VigiaUiState())
     val uiState: StateFlow<VigiaUiState> = _uiState.asStateFlow()
 
     private var sseCall: Call? = null
     private var sseReconnectJob: Job? = null
+    private var debouncedRefreshJob: Job? = null
 
     init {
-        if (sessionStore.sessionToken != null) {
-            bootstrapSession()
+        // Carrega o EncryptedSharedPreferences fora da Main Thread para abertura instantânea
+        viewModelScope.launch(Dispatchers.IO) {
+            sessionStore.ensureLoaded()
+            val hasToken = sessionStore.sessionToken != null
+            _uiState.update {
+                it.copy(
+                    initializing = false,
+                    vpsUrl = sessionStore.vpsUrl,
+                    authenticated = hasToken,
+                    paired = sessionStore.paired,
+                    user = sessionStore.userEmail?.let { email ->
+                        UserProfile(email = email, name = sessionStore.userName.orEmpty())
+                    },
+                )
+            }
+            if (hasToken) {
+                bootstrapSession()
+            }
         }
     }
 
@@ -96,6 +113,11 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(errorMessage = null, statusMessage = null) }
     }
 
+    fun notifyMessage(msg: String, isError: Boolean = false) {
+        if (isError) _uiState.update { it.copy(errorMessage = msg) }
+        else _uiState.update { it.copy(statusMessage = msg) }
+    }
+
     fun setIncomingShareText(rawText: String?) {
         val url = StoreDetector.extractFirstHttpsUrl(rawText) ?: return
         if (StoreDetector.detectStoreFromUrl(url) != null) {
@@ -110,17 +132,19 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun handleOAuthCallback(code: String, localState: String?) {
-        if (!sessionStore.consumeOAuthState(localState)) {
-            _uiState.update { it.copy(loading = false, errorMessage = "Sessão de login inválida ou expirada. Tente entrar novamente.") }
-            return
-        }
         viewModelScope.launch {
+            sessionStore.ensureLoaded()
+            if (!sessionStore.consumeOAuthState(localState)) {
+                _uiState.update { it.copy(loading = false, errorMessage = "Sessão de login inválida ou expirada. Tente entrar novamente.") }
+                return@launch
+            }
             _uiState.update { it.copy(loading = true, errorMessage = null) }
             try {
                 val exchange = api.exchangeAuthCode(code)
                 sessionStore.saveAuth(exchange)
                 _uiState.update {
                     it.copy(
+                        initializing = false,
                         loading = false,
                         authenticated = true,
                         paired = exchange.paired,
@@ -147,6 +171,7 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
                 sessionStore.userName = me.user.name
                 _uiState.update {
                     it.copy(
+                        initializing = false,
                         loading = false,
                         authenticated = true,
                         paired = me.paired,
@@ -163,15 +188,16 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
                     stopSse()
                     _uiState.update {
                         VigiaUiState(
+                            initializing = false,
                             vpsUrl = sessionStore.vpsUrl,
                             errorMessage = "Sessão expirada ou dispositivo desconectado pelo computador.",
                         )
                     }
                 } else {
-                    _uiState.update { it.copy(loading = false, errorMessage = e.message) }
+                    _uiState.update { it.copy(initializing = false, loading = false, errorMessage = e.message) }
                 }
             } catch (e: Exception) {
-                _uiState.update { it.copy(loading = false, errorMessage = e.message ?: "Servidor VPS inacessível.") }
+                _uiState.update { it.copy(initializing = false, loading = false, errorMessage = e.message ?: "Servidor VPS inacessível.") }
             }
         }
     }
@@ -191,7 +217,7 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     return@launch
                 }
-                val fcmToken = fetchCurrentFcmToken()
+                val fcmToken = sessionStore.fcmToken
                 val pairRes = api.pairDevice(parsed.token, fcmToken)
                 sessionStore.paired = pairRes.paired
                 _uiState.update {
@@ -202,6 +228,7 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 if (pairRes.paired) {
+                    syncFcmTokenBestEffort()
                     refreshAll()
                     startSse()
                 }
@@ -215,8 +242,11 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             if (!sessionStore.paired) return@launch
             try {
-                val userData = api.getUserData()
-                val runtime = api.getRuntimeState()
+                // Busca dados e runtime em paralelo
+                val userDataDeferred = async { api.getUserData() }
+                val runtimeDeferred = async { api.getRuntimeState() }
+                val userData = userDataDeferred.await()
+                val runtime = runtimeDeferred.await()
                 _uiState.update {
                     it.copy(
                         products = userData.products,
@@ -235,6 +265,7 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
                     stopSse()
                     _uiState.update {
                         VigiaUiState(
+                            initializing = false,
                             vpsUrl = sessionStore.vpsUrl,
                             errorMessage = "Sessão revogada. Faça login novamente.",
                         )
@@ -244,6 +275,24 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
                 }
             } catch (e: Exception) {
                 _uiState.update { it.copy(errorMessage = e.message ?: "Erro ao sincronizar dados.") }
+            }
+        }
+    }
+
+    private fun refreshConfigOnlyDebounced() {
+        debouncedRefreshJob?.cancel()
+        debouncedRefreshJob = viewModelScope.launch {
+            delay(300)
+            if (!sessionStore.paired) return@launch
+            runCatching {
+                val userData = api.getUserData()
+                _uiState.update {
+                    it.copy(
+                        products = userData.products,
+                        settings = userData.settings ?: VigiaSettings(),
+                        dataVersion = userData.version,
+                    )
+                }
             }
         }
     }
@@ -303,11 +352,14 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
                 return@launch
             }
             val current = _uiState.value.products.toMutableList()
+            val prev = existingId?.let { id -> current.firstOrNull { it.id == id } }
             val item = ProductItem(
                 id = existingId ?: UUID.randomUUID().toString(),
                 store = store,
                 url = url.trim(),
                 name = name.trim(),
+                title = prev?.title,
+                imageUrl = prev?.imageUrl,
                 target = target,
                 quantity = quantity.coerceIn(1, 100),
                 alert = alert,
@@ -353,7 +405,6 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
             }
         } catch (e: ApiException) {
             if (e.statusCode == 409) {
-                // Recarrega versão atual e tenta salvar novamente
                 refreshAll()
                 _uiState.update {
                     it.copy(
@@ -426,16 +477,48 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             stopSse()
             api.logout()
-            _uiState.value = VigiaUiState(vpsUrl = sessionStore.vpsUrl)
+            _uiState.value = VigiaUiState(initializing = false, vpsUrl = sessionStore.vpsUrl)
         }
     }
 
     private fun startSse() {
         stopSse()
         sseCall = api.openSseStream(
-            onEvent = { eventName, _ ->
-                if (eventName in setOf("config_updated", "monitoring_schedule", "runtime_updated", "pcs_updated", "purchase_updated", "notification_event")) {
-                    refreshAll()
+            onEvent = { eventName, rawData ->
+                // Aplica eventos frequentes direto em memória (zero round-trip HTTP extra!)
+                when (eventName) {
+                    "runtime_updated" -> {
+                        runCatching {
+                            val ev = api.json.decodeFromString<SseRuntimeUpdatedEvent>(rawData)
+                            if (ev.deltas.isNotEmpty()) {
+                                _uiState.update { state ->
+                                    val nextMap = state.runtimeByProductId.toMutableMap()
+                                    for (delta in ev.deltas) {
+                                        nextMap[delta.productId] = delta
+                                    }
+                                    state.copy(runtimeByProductId = nextMap)
+                                }
+                            }
+                        }
+                    }
+                    "monitoring_schedule" -> {
+                        runCatching {
+                            val schedule = api.json.decodeFromString<MonitoringSchedule>(rawData)
+                            _uiState.update { it.copy(monitoring = schedule) }
+                        }
+                    }
+                    "pcs_updated" -> {
+                        runCatching {
+                            val ev = api.json.decodeFromString<SsePcsUpdatedEvent>(rawData)
+                            _uiState.update { it.copy(pcs = ev.pcs) }
+                        }
+                    }
+                    "config_updated" -> {
+                        refreshConfigOnlyDebounced()
+                    }
+                    "purchase_updated", "notification_event" -> {
+                        refreshAll()
+                    }
                 }
             },
             onClosed = {
@@ -457,6 +540,7 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
         sseCall = null
     }
 
+    @Suppress("DEPRECATION")
     private fun syncFcmTokenBestEffort() {
         val cached = sessionStore.fcmToken
         if (!cached.isNullOrBlank()) {
@@ -470,10 +554,6 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
-    }
-
-    private fun fetchCurrentFcmToken(): String? {
-        return sessionStore.fcmToken
     }
 
     override fun onCleared() {

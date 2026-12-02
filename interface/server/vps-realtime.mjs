@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { hostname } from 'node:os';
 import { chromeProfile } from './profiles.mjs';
 
-const DELTA_FIELDS = ['price', 'available', 'eligible', 'seller', 'delivery', 'freight', 'error', 'observation'];
+const DELTA_FIELDS = ['title', 'imageUrl', 'price', 'available', 'eligible', 'seller', 'delivery', 'freight', 'error', 'observation'];
 
 export async function loadOrCreatePcId(dataDirectory) {
   await mkdir(dataDirectory, { recursive: true });

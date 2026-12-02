@@ -1,22 +1,20 @@
 package com.vigia.app.data
 
+import android.content.Context
 import android.os.Build
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
 import java.io.IOException
 import java.net.URLEncoder
-import java.util.concurrent.TimeUnit
 
 class ApiException(
     val statusCode: Int,
@@ -24,7 +22,10 @@ class ApiException(
     val code: String? = null,
 ) : IOException(message)
 
-class VigiaApiClient(private val sessionStore: SessionStore) {
+class VigiaApiClient(
+    context: Context,
+    private val sessionStore: SessionStore = SessionStore.getInstance(context),
+) {
     val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
@@ -32,17 +33,8 @@ class VigiaApiClient(private val sessionStore: SessionStore) {
     }
 
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
-
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .writeTimeout(20, TimeUnit.SECONDS)
-        .build()
-
-    private val sseClient = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(0, TimeUnit.SECONDS)
-        .build()
+    private val client = HttpClients.apiClient(context)
+    private val sseClient = HttpClients.sseClient
 
     fun buildGoogleLoginUrl(): String {
         val localState = sessionStore.issueOAuthState()

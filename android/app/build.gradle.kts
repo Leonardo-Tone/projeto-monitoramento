@@ -31,7 +31,11 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // Otimização R8 ativa + assinado com chave debug para instalar direto do Android Studio
+            // em Build Variants -> release com performance máxima de 120Hz do Jetpack Compose
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

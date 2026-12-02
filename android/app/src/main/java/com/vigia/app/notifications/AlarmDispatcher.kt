@@ -1,11 +1,12 @@
 package com.vigia.app.notifications
 
+import android.app.ActivityManager
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
-import android.os.Build
 import androidx.core.app.NotificationCompat
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.vigia.app.MainActivity
 
@@ -20,8 +21,16 @@ data class AlarmPayload(
 )
 
 object AlarmDispatcher {
-    fun dispatch(context: Context, payload: AlarmPayload) {
+    /**
+     * Dispara a notificação/alarme correspondente ao nível.
+     * Retorna false caso as notificações do sistema estejam bloqueadas (evitando tocar áudio invisível sem botão de parar).
+     */
+    fun dispatch(context: Context, payload: AlarmPayload): Boolean {
         NotificationChannels.ensureCreated(context)
+        if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) {
+            return false
+        }
+
         val normalizedLevel = payload.level.lowercase()
         if (normalizedLevel == "extreme") {
             val serviceIntent = Intent(context, ExtremeAlarmService::class.java).apply {
@@ -33,7 +42,23 @@ object AlarmDispatcher {
                 putExtra(EXTRA_EVENT_TYPE, payload.eventType)
             }
             ContextCompat.startForegroundService(context, serviceIntent)
-            return
+
+            // Se o celular estiver desbloqueado com o app aberto, abre imediatamente a tela cheia com o botão "Silenciar"
+            if (isAppInForeground(context)) {
+                runCatching {
+                    val activityIntent = Intent(context, FullScreenAlarmActivity::class.java).apply {
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                        putExtra(EXTRA_TITLE, payload.title)
+                        putExtra(EXTRA_BODY, payload.body)
+                        putExtra(EXTRA_PRODUCT_NAME, payload.productName)
+                        putExtra(EXTRA_PRODUCT_URL, payload.productUrl)
+                        putExtra(EXTRA_PIX_CODE, payload.pixCode)
+                        putExtra(EXTRA_EVENT_TYPE, payload.eventType)
+                    }
+                    context.startActivity(activityIntent)
+                }
+            }
+            return true
         }
 
         val notificationId = (System.currentTimeMillis() % Int.MAX_VALUE).toInt().coerceAtLeast(100)
@@ -54,6 +79,17 @@ object AlarmDispatcher {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
+        val stopOnTapIntent = Intent(context, AlarmActionReceiver::class.java).apply {
+            action = AlarmActionReceiver.ACTION_DISMISS_NOTIFICATION
+            putExtra(AlarmActionReceiver.EXTRA_NOTIFICATION_ID, notificationId)
+        }
+        val dismissPending = PendingIntent.getBroadcast(
+            context,
+            notificationId + 1,
+            stopOnTapIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
         val builder = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentTitle(payload.title.ifBlank { "Vigia · Alerta" })
@@ -68,16 +104,6 @@ object AlarmDispatcher {
             )
 
         if (isOngoing) {
-            val dismissIntent = Intent(context, AlarmActionReceiver::class.java).apply {
-                action = AlarmActionReceiver.ACTION_DISMISS_NOTIFICATION
-                putExtra(AlarmActionReceiver.EXTRA_NOTIFICATION_ID, notificationId)
-            }
-            val dismissPending = PendingIntent.getBroadcast(
-                context,
-                notificationId + 1,
-                dismissIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
             builder.addAction(0, "Dispensar", dismissPending)
         }
 
@@ -98,10 +124,34 @@ object AlarmDispatcher {
 
         val manager = context.getSystemService(NotificationManager::class.java)
         manager?.notify(notificationId, builder.build())
+        return true
     }
 
     fun stopExtremeAlarm(context: Context) {
-        context.stopService(Intent(context, ExtremeAlarmService::class.java))
+        runCatching {
+            context.startService(
+                Intent(context, ExtremeAlarmService::class.java).apply {
+                    action = ExtremeAlarmService.ACTION_STOP
+                },
+            )
+        }
+        runCatching {
+            context.stopService(Intent(context, ExtremeAlarmService::class.java))
+        }
+        runCatching {
+            context.getSystemService(NotificationManager::class.java)
+                ?.cancel(ExtremeAlarmService.FOREGROUND_NOTIFICATION_ID)
+        }
+    }
+
+    private fun isAppInForeground(context: Context): Boolean {
+        val am = context.getSystemService(ActivityManager::class.java) ?: return false
+        val processes = am.runningAppProcesses ?: return false
+        val pkg = context.packageName
+        return processes.any {
+            it.processName == pkg &&
+                it.importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_FOREGROUND
+        }
     }
 
     const val EXTRA_TITLE = "extra_title"

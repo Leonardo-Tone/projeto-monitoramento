@@ -1539,3 +1539,46 @@ body:has(dialog[open]) { overflow: hidden; }
   font-size: 12px;
 }
 
+/* Fluidez e micro-interações aceleradas por GPU */
+@keyframes vigiaViewEnter {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes vigiaDialogEnter {
+  from { opacity: 0; transform: translateY(8px) scale(0.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes vigiaPulseDot {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(35, 94, 67, 0.45); }
+  50% { box-shadow: 0 0 0 5px rgba(35, 94, 67, 0); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  #products-view:not([hidden]),
+  #devices-view:not([hidden]),
+  #admin-view:not([hidden]),
+  #browser-tests-view:not([hidden]),
+  .settings-section:not([hidden]),
+  .qr-box:not([hidden]) {
+    animation: vigiaViewEnter 190ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  dialog[open] {
+    animation: vigiaDialogEnter 170ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  }
+  .button, .nav-item, .store-tab, .settings-tab, .icon-button {
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 110ms ease, box-shadow 140ms ease;
+  }
+  .button:active:not(:disabled), .icon-button:active:not(:disabled) {
+    transform: scale(0.98);
+  }
+  .product-card, .admin-card, .paired-device-item {
+    transition: border-color 160ms ease, box-shadow 180ms ease, transform 160ms ease;
+  }
+  .product-card:hover {
+    transform: translateY(-1px);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.05);
+  }
+  .status-dot.online, .status-dot.running {
+    animation: vigiaPulseDot 2.2s ease-in-out infinite;
+  }
+}
+

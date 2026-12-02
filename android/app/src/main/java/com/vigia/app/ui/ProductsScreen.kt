@@ -1,5 +1,11 @@
 package com.vigia.app.ui
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -40,26 +46,29 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.vigia.app.data.ProductItem
 import com.vigia.app.data.RuntimeProductState
 import com.vigia.app.data.StoreDetector
+import com.vigia.app.ui.components.ProductThumbnail
 import com.vigia.app.ui.theme.VigiaCard
 import com.vigia.app.ui.theme.VigiaPill
 import com.vigia.app.ui.theme.VigiaThemeColors
@@ -111,25 +120,45 @@ fun ProductsScreen(
         }
     }
 
-    val filteredProducts = remember(state.products, search, storeFilter) {
-        val q = search.trim().lowercase()
-        state.products.filter { item ->
-            val storeOk = storeFilter == "all" || item.store == storeFilter
-            val searchOk = q.isEmpty() ||
-                item.name.lowercase().contains(q) ||
-                item.title.orEmpty().lowercase().contains(q) ||
-                item.url.lowercase().contains(q)
-            storeOk && searchOk
+    val filteredProducts by remember(state.products, search, storeFilter) {
+        derivedStateOf {
+            val q = search.trim().lowercase()
+            state.products.filter { item ->
+                val storeOk = storeFilter == "all" || item.store == storeFilter
+                val searchOk = q.isEmpty() ||
+                    item.name.lowercase().contains(q) ||
+                    item.title.orEmpty().lowercase().contains(q) ||
+                    item.url.lowercase().contains(q)
+                storeOk && searchOk
+            }
         }
     }
 
+    val bannerBg by animateColorAsState(
+        targetValue = if (state.monitoring.running) colors.greenWash else colors.paper,
+        animationSpec = tween(220),
+        label = "banner_bg",
+    )
+    val bannerBorder by animateColorAsState(
+        targetValue = if (state.monitoring.running) colors.green.copy(alpha = 0.35f) else colors.line,
+        animationSpec = tween(220),
+        label = "banner_border",
+    )
+
+    val pulseTransition = rememberInfiniteTransition(label = "pulse_dot")
+    val dotAlpha by pulseTransition.animateFloat(
+        initialValue = 1f,
+        targetValue = 0.35f,
+        animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
+        label = "dot_alpha",
+    )
+
     Box(modifier = modifier.fillMaxSize().background(colors.surface)) {
         Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-            // Cabeçalho de controle de monitoramento no estilo Vigia
             VigiaCard(
                 modifier = Modifier.fillMaxWidth(),
-                containerColor = if (state.monitoring.running) colors.greenWash else colors.paper,
-                borderColor = if (state.monitoring.running) colors.green.copy(alpha = 0.35f) else colors.line,
+                containerColor = bannerBg,
+                borderColor = bannerBorder,
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -141,6 +170,7 @@ fun ProductsScreen(
                             Box(
                                 modifier = Modifier
                                     .size(9.dp)
+                                    .alpha(if (state.monitoring.running) dotAlpha else 1f)
                                     .clip(CircleShape)
                                     .background(if (state.monitoring.running) colors.green else colors.muted),
                             )
@@ -191,7 +221,6 @@ fun ProductsScreen(
 
             Spacer(Modifier.height(12.dp))
 
-            // Abas de plataforma (iguais às do desktop)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 val chipColors = FilterChipDefaults.filterChipColors(
                     selectedContainerColor = colors.ink,
@@ -271,6 +300,7 @@ fun ProductsScreen(
                         ProductCard(
                             product = product,
                             runtime = state.runtimeByProductId[product.id],
+                            modifier = Modifier.animateItem(),
                             onEdit = {
                                 editingProduct = product
                                 prefillUrl = null
@@ -279,7 +309,7 @@ fun ProductsScreen(
                             onDelete = { productToDelete = product },
                         )
                     }
-                    item { Spacer(Modifier.height(76.dp)) }
+                    item(key = "bottom_spacer") { Spacer(Modifier.height(76.dp)) }
                 }
             }
         }
@@ -343,11 +373,15 @@ fun ProductsScreen(
 private fun ProductCard(
     product: ProductItem,
     runtime: RuntimeProductState?,
+    modifier: Modifier = Modifier,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
 ) {
     val colors = VigiaThemeColors.current
     val isAmazon = product.store == "amazon"
+    val resolvedImageUrl = runtime?.imageUrl ?: product.imageUrl
+    val resolvedTitle = product.name.ifBlank { runtime?.title ?: product.title ?: product.url }
+
     val (availText, availBg, availFg) = when (runtime?.available) {
         true -> if (runtime.eligible == false) {
             Triple("Inelegível", colors.warningWash, colors.warning)
@@ -358,35 +392,29 @@ private fun ProductCard(
         null -> Triple("Aguardando PC", colors.raised, colors.muted)
     }
 
-    VigiaCard(modifier = Modifier.fillMaxWidth()) {
+    VigiaCard(modifier = modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.Top,
         ) {
             Row(modifier = Modifier.weight(1f), verticalAlignment = Alignment.CenterVertically) {
-                Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = if (isAmazon) Color(0xFF232F3E) else Color(0xFFFFE600),
-                    modifier = Modifier.size(26.dp),
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Text(
-                            text = if (isAmazon) "a" else "m",
-                            color = if (isAmazon) Color(0xFFFF9900) else Color(0xFF2D3277),
-                            fontWeight = FontWeight.ExtraBold,
-                            style = MaterialTheme.typography.labelMedium,
-                        )
-                    }
-                }
-                Spacer(Modifier.width(10.dp))
+                ProductThumbnail(
+                    imageUrl = resolvedImageUrl,
+                    store = product.store,
+                    size = 52.dp,
+                )
+                Spacer(Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = product.name.ifBlank { product.title ?: product.url },
+                        text = resolvedTitle,
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.SemiBold,
                         color = colors.ink,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
+                    Spacer(Modifier.height(2.dp))
                     Text(
                         text = if (isAmazon) "Amazon Brasil" else "Mercado Livre",
                         style = MaterialTheme.typography.labelSmall,
@@ -395,10 +423,10 @@ private fun ProductCard(
                 }
             }
             Row {
-                IconButton(onClick = onEdit, modifier = Modifier.size(36.dp)) {
+                IconButton(onClick = onEdit, modifier = Modifier.size(34.dp)) {
                     Icon(Icons.Default.Edit, contentDescription = "Editar", tint = colors.secondary, modifier = Modifier.size(18.dp))
                 }
-                IconButton(onClick = onDelete, modifier = Modifier.size(36.dp)) {
+                IconButton(onClick = onDelete, modifier = Modifier.size(34.dp)) {
                     Icon(Icons.Default.Delete, contentDescription = "Remover", tint = colors.muted, modifier = Modifier.size(18.dp))
                 }
             }
