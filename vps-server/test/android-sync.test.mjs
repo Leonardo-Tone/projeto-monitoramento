@@ -635,3 +635,77 @@ test('Global availability history (with 3-min multi-PC dedupe) and purchase orde
     await app.close();
   }
 });
+
+test('Admin-only release channel (latest-admin.json / latest-android-admin.json) hides and blocks beta downloads from non-admin users', async () => {
+  const releasesDir = await mkdtemp(join(tmpdir(), 'vigia-admin-rel-'));
+  let profile = { googleSub: 'sub-admin-rel', email: 'admin@gmail.com', name: 'Admin', picture: '' };
+  const { app, baseUrl } = await startTestVps({
+    releasesDir,
+    oauthExchange: async () => profile,
+  });
+
+  try {
+    await writeFile(join(releasesDir, 'Vigia-Setup-0.15.0.exe'), Buffer.from('stable-exe'));
+    await writeFile(join(releasesDir, 'Vigia-Setup-0.16.0.exe'), Buffer.from('admin-beta-exe'));
+    await writeFile(join(releasesDir, 'Vigia-Android-0.2.0.apk'), Buffer.from('admin-beta-apk'));
+
+    await writeFile(join(releasesDir, 'latest.json'), JSON.stringify({
+      version: '0.15.0',
+      filename: 'Vigia-Setup-0.15.0.exe',
+      format: 'exe',
+      sha256: 'stable-sha',
+    }));
+    await writeFile(join(releasesDir, 'latest-admin.json'), JSON.stringify({
+      version: '0.16.0',
+      filename: 'Vigia-Setup-0.16.0.exe',
+      format: 'exe',
+      sha256: 'beta-sha',
+    }));
+    await writeFile(join(releasesDir, 'latest-android-admin.json'), JSON.stringify({
+      version: '0.2.0',
+      filename: 'Vigia-Android-0.2.0.apk',
+      format: 'apk',
+      sha256: 'apk-sha',
+    }));
+
+    const admin = await loginAs(baseUrl, { deviceLabel: 'Admin-PC', deviceType: 'desktop' });
+    const adminHeaders = { Authorization: `Bearer ${admin.sessionToken}`, 'Content-Type': 'application/json' };
+
+    // Adiciona usuário comum na allowlist
+    await fetch(`${baseUrl}/api/admin/allowlist`, {
+      method: 'POST',
+      headers: adminHeaders,
+      body: JSON.stringify({ email: 'regular@gmail.com', role: 'user' }),
+    });
+    profile = { googleSub: 'sub-regular', email: 'regular@gmail.com', name: 'Regular', picture: '' };
+    const regular = await loginAs(baseUrl, { deviceLabel: 'User-PC', deviceType: 'desktop' });
+    const regularHeaders = { Authorization: `Bearer ${regular.sessionToken}` };
+
+    // Admin enxerga 0.16.0 desktop e 0.2.0 android (channel: admin) e baixa ambos
+    const adminDesk = await (await fetch(`${baseUrl}/api/updates/latest`, { headers: adminHeaders })).json();
+    assert.equal(adminDesk.version, '0.16.0');
+    assert.equal(adminDesk.channel, 'admin');
+    const adminAnd = await (await fetch(`${baseUrl}/api/updates/latest?platform=android`, { headers: adminHeaders })).json();
+    assert.equal(adminAnd.available, true);
+    assert.equal(adminAnd.version, '0.2.0');
+    assert.equal(adminAnd.channel, 'admin');
+    const adminDl = await fetch(`${baseUrl}/api/updates/download/Vigia-Setup-0.16.0.exe`, { headers: adminHeaders });
+    assert.equal(adminDl.status, 200);
+
+    // Usuário comum só enxerga 0.15.0 desktop, não enxerga Android e leva 403 ao tentar baixar o pacote admin
+    const userDesk = await (await fetch(`${baseUrl}/api/updates/latest`, { headers: regularHeaders })).json();
+    assert.equal(userDesk.version, '0.15.0');
+    assert.equal(userDesk.channel, 'stable');
+    const userAnd = await (await fetch(`${baseUrl}/api/updates/latest?platform=android`, { headers: regularHeaders })).json();
+    assert.equal(userAnd.available, false);
+    const blockedExe = await fetch(`${baseUrl}/api/updates/download/Vigia-Setup-0.16.0.exe`, { headers: regularHeaders });
+    assert.equal(blockedExe.status, 403);
+    const blockedApk = await fetch(`${baseUrl}/api/updates/download/Vigia-Android-0.2.0.apk`, { headers: regularHeaders });
+    assert.equal(blockedApk.status, 403);
+    const allowedStable = await fetch(`${baseUrl}/api/updates/download/Vigia-Setup-0.15.0.exe`, { headers: regularHeaders });
+    assert.equal(allowedStable.status, 200);
+  } finally {
+    await app.close();
+    await rm(releasesDir, { recursive: true, force: true });
+  }
+});

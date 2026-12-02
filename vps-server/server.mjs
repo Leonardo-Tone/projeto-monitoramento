@@ -470,19 +470,32 @@ export function createVpsServer({
           return sendJson(200, { ok: true, paired: true, device: result.device });
         }
 
-        if (req.method === 'GET' && url.pathname === '/api/updates/latest') {
-          const platform = url.searchParams.get('platform') === 'android' ? 'android' : 'desktop';
-          const manifestFile = platform === 'android' ? 'latest-android.json' : 'latest.json';
+        const readReleaseManifest = (filename) => {
           try {
-            const manifest = JSON.parse(readFileSync(join(releasesDir, manifestFile), 'utf8'));
-            if (!manifest?.version || !manifest?.filename || !manifest?.sha256) {
-              return sendJson(200, { available: false, platform });
-            }
-            return sendJson(200, { available: true, platform, ...manifest });
+            const parsed = JSON.parse(readFileSync(join(releasesDir, filename), 'utf8'));
+            if (!parsed?.version || !parsed?.filename || !parsed?.sha256) return null;
+            return parsed;
           } catch (err) {
-            if (err.code === 'ENOENT') return sendJson(200, { available: false, platform });
+            if (err.code === 'ENOENT') return null;
             throw err;
           }
+        };
+
+        if (req.method === 'GET' && url.pathname === '/api/updates/latest') {
+          const platform = url.searchParams.get('platform') === 'android' ? 'android' : 'desktop';
+          const publicFile = platform === 'android' ? 'latest-android.json' : 'latest.json';
+          const adminFile = platform === 'android' ? 'latest-android-admin.json' : 'latest-admin.json';
+          if (session.user.role === 'admin') {
+            const adminManifest = readReleaseManifest(adminFile);
+            if (adminManifest) {
+              return sendJson(200, { available: true, platform, channel: 'admin', ...adminManifest });
+            }
+          }
+          const publicManifest = readReleaseManifest(publicFile);
+          if (!publicManifest) {
+            return sendJson(200, { available: false, platform });
+          }
+          return sendJson(200, { available: true, platform, channel: 'stable', ...publicManifest });
         }
 
         if (req.method === 'GET' && url.pathname.startsWith('/api/updates/download/')) {
@@ -490,6 +503,19 @@ export function createVpsServer({
           const safeName = basename(requested);
           if (!safeName || safeName !== requested || !/^[a-zA-Z0-9._-]+\.(?:tar\.gz|exe|apk)$/.test(safeName)) {
             return sendJson(400, { error: 'Nome de arquivo de atualização inválido.' });
+          }
+          if (session.user.role !== 'admin') {
+            const adminOnlyFiles = new Set(
+              [readReleaseManifest('latest-admin.json')?.filename, readReleaseManifest('latest-android-admin.json')?.filename]
+                .filter(Boolean)
+            );
+            const publicFiles = new Set(
+              [readReleaseManifest('latest.json')?.filename, readReleaseManifest('latest-android.json')?.filename]
+                .filter(Boolean)
+            );
+            if (adminOnlyFiles.has(safeName) && !publicFiles.has(safeName)) {
+              return sendJson(403, { error: 'Versão de teste restrita a administradores.' });
+            }
           }
           const filePath = join(releasesDir, safeName);
           let fileStat;
