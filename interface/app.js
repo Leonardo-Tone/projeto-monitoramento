@@ -388,7 +388,7 @@ function renderPairedDevicesList(devices){
       btn.disabled=true;
       $('devices-error').textContent='';
       try {
-        const res=await api(`/api/devices/${encodeURIComponent(dev.deviceId)}`,'DELETE',{});
+        const res=await api(`devices/${encodeURIComponent(dev.deviceId)}`,'DELETE',{});
         renderPairedDevicesList(res.devices??[]);
       }catch(err){
         $('devices-error').textContent=err.message;
@@ -436,7 +436,7 @@ $('save-interval-btn')?.addEventListener('click',async()=>{
     return;
   }
   try {
-    const res=await api('/api/monitoring/interval','POST',{intervalSeconds:val});
+    const res=await api('monitoring/interval','POST',{intervalSeconds:val});
     renderMonitoringScheduleSummary(res.schedule,null);
     announce(`Intervalo de monitoramento atualizado para ${val} segundos.`);
   }catch(err){
@@ -448,7 +448,7 @@ $('generate-qr-btn')?.addEventListener('click',async()=>{
   errEl.textContent='';
   clearQrCountdown();
   try {
-    const res=await api('/api/devices/pairing-token','POST',{});
+    const res=await api('devices/pairing-token','POST',{});
     renderQrMatrix(res.qrMatrix);
     $('qr-box').hidden=false;
     const expiresMs=Date.parse(res.expiresAt);
