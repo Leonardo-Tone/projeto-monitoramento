@@ -2,7 +2,7 @@ import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { loadRegistry, registryWriter, lockService } from './server/storage.mjs';
 import { productInput } from './server/model.mjs';
@@ -116,7 +116,7 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
     let authClientRef=null;
     const service=new MonitoringService({
       registry,save,projectRoot:root,dataDirectory,adapters,loginOpener,notifier,purchaseRunner,
-      onProductsDisarmed:()=>syncToVps().catch(()=>{}),
+      onProductsDisarmed:ids=>syncToVps({disarmedIds:ids}).catch(()=>{}),
       onObservation:(product)=>{deltaBatcher?.queue(product);},
       onAlertEvent:(event,product,shouldNotify)=>{
         if(authClientRef?.authenticated){
@@ -187,11 +187,28 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
     const isServiceBusy=()=>Boolean(service.state().running||service.purchases.state().busy);
     const updater=new AutoUpdater({authClient,targetDirectory:updateTargetDirectory,currentVersion,onRestart,desktopMode,shouldDeferRestart:isServiceBusy});
     let lastAppliedRemoteUpdatedAt=null;
+    let lastAppliedRemoteVersion=null;
+    const applyRemoteSafely=async(remote)=>{
+      if(!remote?.exists)return false;
+      return service.configChange(async()=>{
+        if(service.purchases.state().busy)return false;
+        if(applyRemoteUserData(service,remote)){
+          lastAppliedRemoteUpdatedAt=remote.updatedAt??null;
+          lastAppliedRemoteVersion=remote.version??lastAppliedRemoteVersion;
+          await save(service.registry);
+          return true;
+        }
+        return false;
+      });
+    };
     const recoverRemoteRegistry=async()=>{
       const owner=authClient.session?.user?.id;
       const remote=await authClient.pullUserData();
       if(!remote||!registry.needsRemoteRecovery||authClient.session?.user?.id!==owner||isServiceBusy())return;
-      if(applyRemoteUserData(service,remote))lastAppliedRemoteUpdatedAt=remote.updatedAt??null;
+      if(applyRemoteUserData(service,remote)){
+        lastAppliedRemoteUpdatedAt=remote.updatedAt??null;
+        lastAppliedRemoteVersion=remote.version??null;
+      }
       delete registry.needsRemoteRecovery;
       try {
         await save(registry);
@@ -200,12 +217,38 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
         throw error;
       }
     };
-    syncToVps=async()=>{
+    syncToVps=async({disarmedIds=null}={})=>{
       if(!authClient.authenticated||registry.needsRemoteRecovery)return null;
-      const products=service.registry.products.map(pickSyncProduct);
-      const pushed=await authClient.pushUserData({products,settings:service.settings});
-      if(pushed?.updatedAt)lastAppliedRemoteUpdatedAt=pushed.updatedAt;
-      return pushed;
+      const pushOnce=async()=>{
+        const products=service.registry.products.map(pickSyncProduct);
+        const pushed=await authClient.pushUserData({products,settings:service.settings,baseVersion:lastAppliedRemoteVersion});
+        if(pushed?.updatedAt)lastAppliedRemoteUpdatedAt=pushed.updatedAt;
+        if(pushed?.version!=null)lastAppliedRemoteVersion=pushed.version;
+        return pushed;
+      };
+      try {
+        return await pushOnce();
+      } catch(err) {
+        if(err?.status===409&&err.conflictData){
+          await service.configChange(async()=>{
+            applyRemoteUserData(service,err.conflictData);
+            if(Array.isArray(disarmedIds)&&disarmedIds.length){
+              const set=new Set(disarmedIds);
+              for(const p of service.registry.products){
+                if(set.has(p.id)&&p.auto)p.auto=false;
+              }
+            }
+            lastAppliedRemoteUpdatedAt=err.conflictData.updatedAt??lastAppliedRemoteUpdatedAt;
+            lastAppliedRemoteVersion=err.currentVersion??err.conflictData.version??null;
+            await save(service.registry);
+          });
+          if(Array.isArray(disarmedIds)&&disarmedIds.length){
+            return await pushOnce().catch(()=>null);
+          }
+          return null;
+        }
+        return null;
+      }
     };
     const ensureAccountOwner=async(userId)=>{
       if(!userId)return;
@@ -262,7 +305,11 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
             lastCycleAt[p.store]=String(ts);
           }
         }
-        const hb=await authClient.sendPcHeartbeat({pcId,name:defaultPcName(),appVersion:currentVersion??appVersion,profilesStatus,lastCycleAt});
+        const shopsStatus={
+          amazon:{status:service.shops.amazon?.status??'stopped',message:service.shops.amazon?.message??''},
+          ml:{status:service.shops.ml?.status??'stopped',message:service.shops.ml?.message??''},
+        };
+        const hb=await authClient.sendPcHeartbeat({pcId,name:defaultPcName(),appVersion:currentVersion??appVersion,profilesStatus,lastCycleAt,monitoringRunning:Boolean(service.state().running),shopsStatus});
         if(hb?.schedule)await applyMonitoringScheduleEvent(hb.schedule);
         for(const p of service.registry.products){
           if(p.lastCheckedAt||p.imageUrl||p.title)deltaBatcher?.queue(p);
@@ -281,13 +328,10 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
         if(eventName==='connected'){
           void authClient.getMonitoringState().then(s=>applyMonitoringScheduleEvent(s)).catch(()=>{});
         } else if(eventName==='config_updated'){
-          if(!isServiceBusy()&&!registry.needsRemoteRecovery){
+          if(!service.purchases.state().busy&&!registry.needsRemoteRecovery){
             void authClient.pullUserData().then(async remote=>{
-              if(remote?.exists&&remote.updatedAt!==lastAppliedRemoteUpdatedAt&&!isServiceBusy()){
-                if(applyRemoteUserData(service,remote)){
-                  lastAppliedRemoteUpdatedAt=remote.updatedAt??null;
-                  await save(service.registry);
-                }
+              if(remote?.exists&&(remote.updatedAt!==lastAppliedRemoteUpdatedAt||remote.version!==lastAppliedRemoteVersion)&&!service.purchases.state().busy){
+                await applyRemoteSafely(remote);
               }
             }).catch(()=>{});
           }
@@ -307,10 +351,7 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
           if(authClient.pendingSync||service.purchases.recoveredChanges)await syncToVps();
           const remote=await authClient.pullUserData();
           if(remote?.exists){
-            if(applyRemoteUserData(service,remote)){
-              lastAppliedRemoteUpdatedAt=remote.updatedAt??null;
-              await save(service.registry);
-            }
+            await applyRemoteSafely(remote);
           } else {
             await save(service.registry);
           }
@@ -339,11 +380,8 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
           }
           await sendPcHeartbeatNow();
           const remote=await authClient.pullUserData().catch(()=>null);
-          if(remote?.exists&&remote.updatedAt!==lastAppliedRemoteUpdatedAt&&!service.state().running&&!service.purchases.state().busy){
-            if(applyRemoteUserData(service,remote)){
-              lastAppliedRemoteUpdatedAt=remote.updatedAt??null;
-              await save(service.registry);
-            }
+          if(remote?.exists&&(remote.updatedAt!==lastAppliedRemoteUpdatedAt||remote.version!==lastAppliedRemoteVersion)&&!service.purchases.state().busy){
+            await applyRemoteSafely(remote);
           }
         } finally {
           heartbeatRunning=false;
@@ -361,28 +399,31 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
     const pendingLocalStates=new Map();
     const issueLocalState=()=>{
       const now=Date.now();
-      for(const [k,exp]of pendingLocalStates)if(exp<now)pendingLocalStates.delete(k);
+      for(const [k,entry]of pendingLocalStates)if(entry.expiresAt<now)pendingLocalStates.delete(k);
       if(pendingLocalStates.size>=100){
         const oldest=pendingLocalStates.keys().next().value;
         if(oldest)pendingLocalStates.delete(oldest);
       }
       const value=randomBytes(24).toString('base64url');
-      pendingLocalStates.set(value,now+LOCAL_STATE_TTL_MS);
-      return value;
+      const codeVerifier=randomBytes(32).toString('base64url');
+      const codeChallenge=createHash('sha256').update(codeVerifier).digest('base64url');
+      pendingLocalStates.set(value,{expiresAt:now+LOCAL_STATE_TTL_MS,codeVerifier});
+      return {state:value,codeChallenge};
     };
     const consumeLocalState=received=>{
-      if(!received||typeof received!=='string')return false;
+      if(!received||typeof received!=='string')return null;
       const now=Date.now();
-      for(const [k,exp]of pendingLocalStates)if(exp<now)pendingLocalStates.delete(k);
+      for(const [k,entry]of pendingLocalStates)if(entry.expiresAt<now)pendingLocalStates.delete(k);
       const recvBuf=Buffer.from(received,'utf8');
       let matched=null;
       for(const key of pendingLocalStates.keys()){
         const keyBuf=Buffer.from(key,'utf8');
         if(keyBuf.length===recvBuf.length&&timingSafeEqual(keyBuf,recvBuf))matched=key;
       }
-      if(!matched)return false;
+      if(!matched)return null;
+      const entry=pendingLocalStates.get(matched);
       pendingLocalStates.delete(matched);
-      return true;
+      return entry;
     };
     const staticFiles=new Map([['/','index.html'],['/index.html','index.html'],['/styles.css','styles.css'],['/app.js','app.js'],['/cards.js','cards.js'],['/product-store.js','product-store.js']]);
     const sanitizedState=()=>{
@@ -407,32 +448,30 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
         res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' https://m.media-amazon.com https://images-na.ssl-images-amazon.com https://images-sa.ssl-images-amazon.com https://images-eu.ssl-images-amazon.com https://images-fe.ssl-images-amazon.com https://http2.mlstatic.com https://lh3.googleusercontent.com; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
         if(req.method==='GET'&&url.pathname==='/api/auth/start'){
           if(!authClient.enabled)return json(400,{error:'Servidor VPS não configurado.'});
-          const localState=issueLocalState();
+          const {state:localState,codeChallenge}=issueLocalState();
           const callback=`${origin}/api/auth/callback?local_state=${encodeURIComponent(localState)}`;
-          const target=`${authClient.vpsUrl}/auth/google/start?callback=${encodeURIComponent(callback)}`;
+          const target=`${authClient.vpsUrl}/auth/google/start?callback=${encodeURIComponent(callback)}&client_challenge=${encodeURIComponent(codeChallenge)}&client_challenge_method=S256`;
           res.writeHead(302,{Location:target,'Cache-Control':'no-store'});
           res.end();
           return;
         }
         if(isOAuthCallback){
           const receivedState=url.searchParams.get('local_state')??'';
-          if(!consumeLocalState(receivedState)){
+          const consumed=consumeLocalState(receivedState);
+          if(!consumed){
             return json(400,{error:'Estado de autenticação local inválido ou expirado.'});
           }
           const code=url.searchParams.get('code')??'';
           if(!code)return json(400,{error:'Código de autenticação ausente.'});
           try {
-            const user=await authClient.completeCallback(code);
+            const user=await authClient.completeCallback(code,consumed.codeVerifier);
             await ensureAccountOwner(user?.id);
             if(registry.needsRemoteRecovery){
               await recoverRemoteRegistry();
             } else {
               const remote=await authClient.pullUserData();
               if(remote?.exists){
-                if(applyRemoteUserData(service,remote)){
-                  lastAppliedRemoteUpdatedAt=remote.updatedAt??null;
-                  await save(service.registry);
-                }
+                await applyRemoteSafely(remote);
               } else {
                 await save(service.registry);
                 await syncToVps();

@@ -14,7 +14,7 @@ export class PurchaseManager {
     // Never repeat a request whose result could have reached the marketplace.
     for(const order of registry.purchaseOrders){
       if(['QUEUED','PAUSING_MONITORS','REVALIDATING','CART','CHECKOUT','FINALIZING','WAITING_HUMAN','RESUMING'].includes(order.status)){order.status='UNCERTAIN';order.human=null;order.message='Execução anterior interrompida. Verifique '+ordersPage(order.store)+' antes de rearmar.';this.recoveredChanges=true;}
-      if(['PIX_PENDING','CARD_PAID'].includes(order.status)&&this.disarmProducts(order)){order.autoDisabledAt??=new Date().toISOString();this.recoveredChanges=true;}
+      if(['PIX_PENDING','CARD_PAID'].includes(order.status)&&this.disarmProducts(order).length){order.autoDisabledAt??=new Date().toISOString();this.recoveredChanges=true;}
       if(order.historyVerification?.status==='PENDING'){order.historyVerification={status:'UNAVAILABLE'};this.recoveredChanges=true;}
     }
     this.cycles=new Map();this.consumed=new Map();this.task=null;this.controller=null;this.paused=true;
@@ -23,9 +23,9 @@ export class PurchaseManager {
   invalidateCycle(store){const previous=this.cycles.get(store);if(previous)previous.ok=false;}
   state(){return {busy:Boolean(this.task),error:this.failure??null,orders:this.registry.purchaseOrders.slice(-50)};}
   disarmProducts(order){
-    const ids=new Set(order.items.map(item=>item.productId));let changed=false;
-    for(const product of this.getProducts())if(ids.has(product.id)&&product.auto){product.auto=false;changed=true;}
-    return changed;
+    const ids=new Set(order.items.map(item=>item.productId));const disarmedIds=[];
+    for(const product of this.getProducts())if(ids.has(product.id)&&product.auto){product.auto=false;disarmedIds.push(product.id);}
+    return disarmedIds;
   }
   async cycle(store,{ids=[],ok=true,terminal=false,products}={}) {
     const previous=this.cycles.get(store);this.cycles.set(store,{sequence:(previous?.sequence??0)+1,ids,ok,terminal,products});
@@ -100,7 +100,7 @@ export class PurchaseManager {
         if(Array.isArray(orderReferences))order.historyVerification={status:'PENDING'};
         const disarmed=this.disarmProducts(order);order.autoDisabledAt=new Date().toISOString();
         await this.save(this.registry);
-        if(disarmed)await Promise.resolve(this.onProductsDisarmed?.()).catch(()=>{});
+        if(disarmed.length)await Promise.resolve(this.onProductsDisarmed?.(disarmed)).catch(()=>{});
         await this.notify({id:randomUUID(),title:card?'Vigia · pagamento confirmado':'Vigia · Pix gerado',message:`Pedido com ${order.items.length} produto(s), total R$ ${(order.totalCents/100).toFixed(2).replace('.',',')}.${card?'':' Revise o Pix no painel.'}`}).catch(error=>{order.notificationError=String(error.message).slice(0,200);});
         if(typeof this.completePurchaseClaim==='function'&&activeClaims.length){
           const claimStatus=card?'completed':'pix_pending';
@@ -154,6 +154,6 @@ export class PurchaseManager {
     if(order.status==='FINALIZING')throw new Error('Pedido em finalização.');
     const disarmed=this.disarmProducts(order);
     order.status='CLOSED';order.message='Revisado pelo usuário. Compra automática desativada nestes produtos.';order.updatedAt=new Date().toISOString();await this.save(this.registry);
-    if(disarmed)await Promise.resolve(this.onProductsDisarmed?.()).catch(()=>{});
+    if(disarmed.length)await Promise.resolve(this.onProductsDisarmed?.(disarmed)).catch(()=>{});
   }
 }

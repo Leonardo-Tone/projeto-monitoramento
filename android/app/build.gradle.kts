@@ -23,8 +23,8 @@ android {
         applicationId = "com.vigia.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "0.2.1"
+        versionCode = 4
+        versionName = "0.2.2"
 
         buildConfigField("String", "DEFAULT_VPS_URL", "\"$defaultVpsUrl\"")
     }
@@ -91,4 +91,6 @@ dependencies {
 
     implementation(platform(libs.firebase.bom))
     implementation(libs.firebase.messaging)
+
+    testImplementation("junit:junit:4.13.2")
 }

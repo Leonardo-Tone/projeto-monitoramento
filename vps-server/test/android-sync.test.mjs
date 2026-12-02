@@ -709,3 +709,156 @@ test('Admin-only release channel (latest-admin.json / latest-android-admin.json)
     await rm(releasesDir, { recursive: true, force: true });
   }
 });
+
+test('Regression F-03: Client<->VPS PKCE S256 blocks stolen auth codes without matching verifier', async () => {
+  const { createHash, randomBytes } = await import('node:crypto');
+  const { app, baseUrl } = await startTestVps({
+    oauthExchange: async () => ({ googleSub: 'sub-pkce', email: 'admin@gmail.com', name: 'Admin', picture: '' }),
+  });
+  try {
+    // Desafio malformado retorna 400
+    const badStart = await fetch(
+      `${baseUrl}/auth/google/start?callback=${encodeURIComponent('vigia://auth/callback?local_state=s1')}&client_challenge=short&client_challenge_method=S256`,
+      { redirect: 'manual' },
+    );
+    assert.equal(badStart.status, 400);
+
+    // Fluxo com PKCE válido -> troca com verifier errado falha (401)
+    const verifier1 = randomBytes(32).toString('base64url');
+    const challenge1 = createHash('sha256').update(verifier1).digest('base64url');
+    const start1 = await fetch(
+      `${baseUrl}/auth/google/start?callback=${encodeURIComponent('vigia://auth/callback?local_state=s2')}&client_challenge=${encodeURIComponent(challenge1)}&client_challenge_method=S256`,
+      { redirect: 'manual' },
+    );
+    assert.equal(start1.status, 302);
+    const state1 = new URL(start1.headers.get('location')).searchParams.get('state');
+    const cb1 = await fetch(`${baseUrl}/auth/google/callback?code=g1&state=${encodeURIComponent(state1)}`, { redirect: 'manual' });
+    assert.equal(cb1.status, 302);
+    const stolenCode = new URL(cb1.headers.get('location')).searchParams.get('code');
+
+    const badExchange = await fetch(`${baseUrl}/api/auth/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: stolenCode, clientVerifier: randomBytes(32).toString('base64url') }),
+    });
+    assert.equal(badExchange.status, 401);
+
+    // Fluxo com PKCE válido -> troca com verifier correto funciona (200)
+    const verifier2 = randomBytes(32).toString('base64url');
+    const challenge2 = createHash('sha256').update(verifier2).digest('base64url');
+    const start2 = await fetch(
+      `${baseUrl}/auth/google/start?callback=${encodeURIComponent('vigia://auth/callback?local_state=s3')}&client_challenge=${encodeURIComponent(challenge2)}&client_challenge_method=S256`,
+      { redirect: 'manual' },
+    );
+    const state2 = new URL(start2.headers.get('location')).searchParams.get('state');
+    const cb2 = await fetch(`${baseUrl}/auth/google/callback?code=g2&state=${encodeURIComponent(state2)}`, { redirect: 'manual' });
+    const validCode = new URL(cb2.headers.get('location')).searchParams.get('code');
+
+    const okExchange = await fetch(`${baseUrl}/api/auth/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: validCode, clientVerifier: verifier2 }),
+    });
+    assert.equal(okExchange.status, 200);
+    const okData = await okExchange.json();
+    assert.equal(okData.deviceType, 'android');
+    assert.ok(okData.sessionToken);
+  } finally {
+    await app.close();
+  }
+});
+
+test('Regression F-05/F-06/F-09/F-12: store product limits, interval settings sync, stale running reconcile, and 7-day PC retention', async () => {
+  const { app, baseUrl } = await startTestVps({
+    oauthExchange: async () => ({ googleSub: 'sub-reg', email: 'admin@gmail.com', name: 'Admin', picture: '' }),
+  });
+  try {
+    const pcAuth = await loginAs(baseUrl, { callback: 'http://127.0.0.1:45123/api/auth/callback', deviceLabel: 'PC-Principal' });
+    const pcHeaders = { Authorization: `Bearer ${pcAuth.sessionToken}`, 'Content-Type': 'application/json' };
+    const me = await (await fetch(`${baseUrl}/api/me`, { headers: pcHeaders })).json();
+
+    // F-05: 11 produtos na mesma loja -> 400
+    const elevenAmazon = Array.from({ length: 11 }, (_, i) => ({
+      id: `amz-${i}`,
+      store: 'amazon',
+      url: `https://www.amazon.com.br/dp/B0000000${String(i).padStart(2, '0')}`,
+    }));
+    const overLimit = await fetch(`${baseUrl}/api/user/data`, {
+      method: 'PUT',
+      headers: pcHeaders,
+      body: JSON.stringify({ products: elevenAmazon, settings: {} }),
+    });
+    assert.equal(overLimit.status, 400);
+
+    // F-05: ASIN duplicado na mesma loja -> 400
+    const dupAmazon = [
+      { id: 'amz-a', store: 'amazon', url: 'https://www.amazon.com.br/dp/B0H77XCW4M' },
+      { id: 'amz-b', store: 'amazon', url: 'https://www.amazon.com.br/dp/B0H77XCW4M?ref=test' },
+    ];
+    const dupRes = await fetch(`${baseUrl}/api/user/data`, {
+      method: 'PUT',
+      headers: pcHeaders,
+      body: JSON.stringify({ products: dupAmazon, settings: {} }),
+    });
+    assert.equal(dupRes.status, 400);
+
+    // Salva 1 produto válido para testar F-09
+    const okSave = await fetch(`${baseUrl}/api/user/data`, {
+      method: 'PUT',
+      headers: pcHeaders,
+      body: JSON.stringify({ products: [dupAmazon[0]], settings: { monitoring: { intervalSeconds: 30 } } }),
+    });
+    assert.equal(okSave.status, 200);
+
+    // Heartbeat de dois PCs com mesmo nome; PC-2 fica offline 5 minutos -> F-12 garante que não é apagado (< 7 dias)
+    await fetch(`${baseUrl}/api/pcs/heartbeat`, {
+      method: 'POST',
+      headers: pcHeaders,
+      body: JSON.stringify({ pcId: 'pc-same-1', name: 'DESKTOP-IGUAL', monitoringRunning: false }),
+    });
+    await fetch(`${baseUrl}/api/pcs/heartbeat`, {
+      method: 'POST',
+      headers: pcHeaders,
+      body: JSON.stringify({ pcId: 'pc-same-2', name: 'DESKTOP-IGUAL', monitoringRunning: false }),
+    });
+    const fiveMinAgo = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+    app.db.raw.prepare('UPDATE pc_devices SET last_seen_at = ? WHERE pc_id = ?').run(fiveMinAgo, 'pc-same-2');
+    await fetch(`${baseUrl}/api/pcs/heartbeat`, {
+      method: 'POST',
+      headers: pcHeaders,
+      body: JSON.stringify({ pcId: 'pc-same-1', name: 'DESKTOP-IGUAL', monitoringRunning: false }),
+    });
+    const pcsList = app.db.listPcs(me.user.id);
+    assert.equal(pcsList.length, 2, 'PC offline há 5 minutos não deve ser apagado');
+
+    // F-09: alterar intervalo em /api/monitoring/control sincroniza settings.monitoring.intervalSeconds em user_data
+    const ctrlRes = await fetch(`${baseUrl}/api/monitoring/control`, {
+      method: 'POST',
+      headers: pcHeaders,
+      body: JSON.stringify({ action: 'start', intervalSeconds: 45 }),
+    });
+    assert.equal(ctrlRes.status, 200);
+    const userDataAfter = await (await fetch(`${baseUrl}/api/user/data`, { headers: pcHeaders })).json();
+    assert.equal(userDataAfter.settings.monitoring.intervalSeconds, 45);
+
+    // F-06: simula epochMs antigo (> 20s) e PC online reportando monitoringRunning: false com erro nas lojas -> reconcilia running=false
+    app.db.raw.prepare('UPDATE monitoring_state SET epoch_ms = ? WHERE user_id = ?').run(Date.now() - 30_000, me.user.id);
+    const hbCrash = await fetch(`${baseUrl}/api/pcs/heartbeat`, {
+      method: 'POST',
+      headers: pcHeaders,
+      body: JSON.stringify({
+        pcId: 'pc-same-1',
+        name: 'DESKTOP-IGUAL',
+        monitoringRunning: false,
+        shopsStatus: { amazon: { status: 'error', message: 'Login expirado' }, ml: { status: 'stopped', message: 'Parado' } },
+      }),
+    });
+    assert.equal(hbCrash.status, 200);
+    const hbData = await hbCrash.json();
+    assert.equal(hbData.schedule.running, false);
+    const pc1 = hbData.pcs.find(p => p.pcId === 'pc-same-1');
+    assert.equal(pc1.shopsStatus.amazon.status, 'error');
+  } finally {
+    await app.close();
+  }
+});

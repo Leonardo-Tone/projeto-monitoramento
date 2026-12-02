@@ -1,4 +1,5 @@
 import { createServer } from 'node:http';
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { createReadStream, readFileSync, statSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -216,7 +217,9 @@ export function createVpsServer({
   const rateLimitWindowMs = rateLimit.windowMs ?? 60_000;
   const rateLimitAuthMax = rateLimit.authMax ?? 30;
   const rateLimitApiMax = rateLimit.apiMax ?? 120;
+  const MAX_RATE_BUCKETS = rateLimit.maxBuckets ?? 5000;
   const rateBuckets = new Map();
+  const isLoopbackAddress = (addr) => addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
 
   const checkRateLimit = (req, pathname) => {
     if (!rateLimitEnabled) return { allowed: true };
@@ -225,13 +228,21 @@ export function createVpsServer({
     if (!isAuthPath && !isApiPath) return { allowed: true };
     const bucketGroup = isAuthPath ? 'auth' : 'api';
     const max = isAuthPath ? rateLimitAuthMax : rateLimitApiMax;
-    const forwarded = String(req.headers['x-forwarded-for'] ?? '').split(',').map(s => s.trim()).filter(Boolean).at(-1) ?? '';
-    const ip = forwarded || req.socket?.remoteAddress || 'unknown';
+    const remoteAddress = req.socket?.remoteAddress || 'unknown';
+    const forwarded = isLoopbackAddress(remoteAddress)
+      ? (String(req.headers['x-forwarded-for'] ?? '').split(',').map(s => s.trim()).filter(Boolean).at(-1) ?? '')
+      : '';
+    const ip = forwarded || remoteAddress;
     const key = `${bucketGroup}:${ip}`;
     const now = Date.now();
-    if (rateBuckets.size > 1000) {
+    if (rateBuckets.size >= 1000) {
       for (const [k, entry] of rateBuckets) {
         if (entry.resetAt <= now) rateBuckets.delete(k);
+      }
+      while (rateBuckets.size >= MAX_RATE_BUCKETS) {
+        const oldestKey = rateBuckets.keys().next().value;
+        if (!oldestKey) break;
+        rateBuckets.delete(oldestKey);
       }
     }
     const existing = rateBuckets.get(key);
@@ -297,8 +308,20 @@ export function createVpsServer({
             status: 'error',
           }));
         }
+        const clientChallenge = String(url.searchParams.get('client_challenge') ?? '').trim();
+        const clientChallengeMethod = String(url.searchParams.get('client_challenge_method') ?? '').trim();
+        if (clientChallenge) {
+          if (!/^[A-Za-z0-9_-]{43,128}$/.test(clientChallenge) || (clientChallengeMethod && clientChallengeMethod !== 'S256')) {
+            return sendHtml(400, renderHtmlPage({
+              title: 'Vigia · Parâmetro PKCE inválido',
+              heading: 'Desafio PKCE inválido',
+              message: 'Inicie o login novamente a partir do aplicativo Vigia.',
+              status: 'error',
+            }));
+          }
+        }
         const { codeVerifier, codeChallenge } = generatePkce();
-        const state = db.createOAuthState({ codeVerifier, callbackUrl });
+        const state = db.createOAuthState({ codeVerifier, callbackUrl, clientChallenge });
         const googleUrl = buildGoogleAuthUrl({
           clientId: googleClientId,
           redirectUri,
@@ -380,7 +403,10 @@ export function createVpsServer({
 
         const target = new URL(oauthState.callbackUrl);
         const boundDeviceType = target.protocol === 'vigia:' ? 'android' : 'desktop';
-        const authCode = db.createAuthCode(user.id, { deviceType: boundDeviceType });
+        const authCode = db.createAuthCode(user.id, {
+          deviceType: boundDeviceType,
+          clientChallenge: oauthState.clientChallenge || '',
+        });
         target.searchParams.set('code', authCode);
         res.writeHead(302, { Location: target.toString(), 'Cache-Control': 'no-store' });
         res.end();
@@ -393,6 +419,18 @@ export function createVpsServer({
         if (!code) return sendJson(400, { error: 'Código de autenticação ausente.' });
         const authRecord = db.consumeAuthCode(code);
         if (!authRecord) return sendJson(401, { error: 'Código inválido ou expirado.' });
+        if (authRecord.clientChallenge) {
+          const verifier = String(body.clientVerifier ?? '').trim();
+          if (!verifier || verifier.length < 43 || verifier.length > 128) {
+            return sendJson(401, { error: 'Verificador PKCE ausente ou inválido.' });
+          }
+          const computed = createHash('sha256').update(verifier).digest('base64url');
+          const expectedBuf = Buffer.from(authRecord.clientChallenge, 'utf8');
+          const computedBuf = Buffer.from(computed, 'utf8');
+          if (expectedBuf.length !== computedBuf.length || !timingSafeEqual(expectedBuf, computedBuf)) {
+            return sendJson(401, { error: 'Verificador PKCE não corresponde ao desafio inicial.' });
+          }
+        }
         const user = db.getUserById(authRecord.userId);
         if (!user || !db.getAllowedEmail(user.email)) {
           return sendJson(403, { error: 'Conta não autorizada.' });
@@ -601,6 +639,36 @@ export function createVpsServer({
           if (body.products.length > 100) {
             return sendJson(400, { error: 'O limite máximo é de 100 produtos por conta.' });
           }
+          const storeCounts = { amazon: 0, ml: 0 };
+          const seenProductKeys = new Set();
+          for (const item of body.products) {
+            const st = item?.store;
+            if (st === 'amazon' || st === 'ml') {
+              storeCounts[st] += 1;
+              if (storeCounts[st] > 10) {
+                const label = st === 'amazon' ? 'Amazon' : 'Mercado Livre';
+                return sendJson(400, { error: `O limite desta plataforma (${label}) é de 10 produtos.` });
+              }
+              const rawUrl = String(item?.url ?? '').trim();
+              if (rawUrl) {
+                let code = null;
+                if (st === 'amazon') {
+                  code = /\/(?:dp|gp\/product|gp\/aw\/d)\/([A-Z0-9]{10})(?:[/?#]|$)/i.exec(rawUrl)?.[1]?.toUpperCase() ?? null;
+                } else {
+                  const fromItem = /item_id(?:=|%3A|:)(MLB\d+)/i.exec(rawUrl)?.[1];
+                  const fromPath = /\/(MLB)-?(\d+)/i.exec(rawUrl)?.[2];
+                  code = fromItem ? fromItem.toUpperCase() : (fromPath ? `MLB${fromPath}` : null);
+                }
+                if (code) {
+                  const key = `${st}:${code}`;
+                  if (seenProductKeys.has(key)) {
+                    return sendJson(400, { error: `Anúncio duplicado na mesma plataforma (${code}).` });
+                  }
+                  seenProductKeys.add(key);
+                }
+              }
+            }
+          }
           if (body.settings !== null && body.settings !== undefined && (typeof body.settings !== 'object' || Array.isArray(body.settings))) {
             return sendJson(400, { error: 'O campo settings deve ser um objeto.' });
           }
@@ -640,6 +708,8 @@ export function createVpsServer({
               appVersion: body.appVersion ?? '',
               profilesStatus: body.profilesStatus ?? {},
               lastCycleAt: body.lastCycleAt ?? null,
+              monitoringRunning: typeof body.monitoringRunning === 'boolean' ? body.monitoringRunning : null,
+              shopsStatus: body.shopsStatus ?? null,
             });
           } catch (err) {
             return sendJson(400, { error: err.message });
@@ -647,7 +717,7 @@ export function createVpsServer({
           if (hb.becameOnline || hb.profilesChanged) {
             emitUserEvent(session.user.id, 'pcs_updated', { pcs: hb.pcs });
           }
-          if (hb.becameOnline) {
+          if (hb.becameOnline || hb.reconciledRunning) {
             emitUserEvent(session.user.id, 'monitoring_schedule', hb.schedule);
           }
           return sendJson(200, { ok: true, pcId: hb.pcId, pcs: hb.pcs, schedule: hb.schedule });
@@ -746,8 +816,17 @@ export function createVpsServer({
           } catch (err) {
             return sendJson(400, { error: err.message });
           }
-          emitUserEvent(session.user.id, 'monitoring_schedule', schedule);
-          return sendJson(200, { ok: true, ...schedule });
+          const { settingsSynced, ...publicSchedule } = schedule;
+          emitUserEvent(session.user.id, 'monitoring_schedule', publicSchedule);
+          if (settingsSynced) {
+            const ud = db.getUserData(session.user.id);
+            emitUserEvent(session.user.id, 'config_updated', {
+              version: ud.version,
+              updatedAt: ud.updatedAt,
+              source: session.deviceType,
+            });
+          }
+          return sendJson(200, { ok: true, ...publicSchedule });
         }
 
         // --- Telemetria ao Vivo (Deltas) ---

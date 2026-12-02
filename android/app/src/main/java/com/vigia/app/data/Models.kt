@@ -178,12 +178,21 @@ data class SsePcsUpdatedEvent(
 
 @Immutable
 @Serializable
+data class ShopStatusInfo(
+    val status: String = "stopped",
+    val message: String = "",
+)
+
+@Immutable
+@Serializable
 data class PcDevice(
     val pcId: String,
     val name: String = "",
     val appVersion: String = "",
     val profilesStatus: Map<String, String> = emptyMap(),
     val lastCycleAt: Map<String, String> = emptyMap(),
+    val monitoringRunning: Boolean = false,
+    val shopsStatus: Map<String, ShopStatusInfo> = emptyMap(),
     val online: Boolean = false,
     val lastSeenAt: String? = null,
 )
@@ -339,5 +348,46 @@ object StoreDetector {
             host == "mercadolivre.com.br" || host.endsWith(".mercadolivre.com.br") || host == "meli.la" -> "ml"
             else -> null
         }
+    }
+
+    private val amazonAsinRegex = Regex("""/(?:dp|gp/product|gp/aw/d)/([A-Z0-9]{10})(?:[/?#]|$)""", RegexOption.IGNORE_CASE)
+    private val mlItemIdRegex = Regex("""item_id(?:=|%3A|:)(MLB\d+)""", RegexOption.IGNORE_CASE)
+    private val mlPathCodeRegex = Regex("""/(MLB)-?(\d+)""", RegexOption.IGNORE_CASE)
+
+    fun extractProductCode(store: String, url: String): String? {
+        val trimmed = url.trim()
+        if (store == "amazon") {
+            return amazonAsinRegex.find(trimmed)?.groupValues?.getOrNull(1)?.uppercase()
+        }
+        if (store == "ml") {
+            val fromItemId = mlItemIdRegex.find(trimmed)?.groupValues?.getOrNull(1)
+            if (!fromItemId.isNullOrEmpty()) return fromItemId.uppercase()
+            val num = mlPathCodeRegex.find(trimmed)?.groupValues?.getOrNull(2)
+            if (!num.isNullOrEmpty()) return "MLB$num"
+        }
+        return null
+    }
+}
+
+object SemverUtils {
+    fun compareSemver(a: String?, b: String?): Int {
+        val pa = (a ?: "0.0.0").trim().removePrefix("v").split(".").map { it.toIntOrNull() ?: 0 }
+        val pb = (b ?: "0.0.0").trim().removePrefix("v").split(".").map { it.toIntOrNull() ?: 0 }
+        val len = maxOf(pa.size, pb.size, 3)
+        for (i in 0 until len) {
+            val va = pa.getOrElse(i) { 0 }
+            val vb = pb.getOrElse(i) { 0 }
+            if (va > vb) return 1
+            if (va < vb) return -1
+        }
+        return 0
+    }
+}
+
+object PkceUtils {
+    fun s256Challenge(verifier: String): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(verifier.toByteArray(Charsets.US_ASCII))
+        return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
     }
 }

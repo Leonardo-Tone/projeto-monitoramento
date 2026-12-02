@@ -17,6 +17,7 @@ import com.vigia.app.data.PurchaseClaimItem
 import com.vigia.app.data.PurchaseOrderEntry
 import com.vigia.app.data.QrPayload
 import com.vigia.app.data.RuntimeProductState
+import com.vigia.app.data.SemverUtils
 import com.vigia.app.data.SessionStore
 import com.vigia.app.data.SsePcsUpdatedEvent
 import com.vigia.app.data.SseRuntimeUpdatedEvent
@@ -85,6 +86,9 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
     private var sseCall: Call? = null
     private var sseReconnectJob: Job? = null
     private var debouncedRefreshJob: Job? = null
+    @Volatile
+    private var appInForeground: Boolean = true
+    private var sseConnectedOnce: Boolean = false
 
     init {
         // Carrega o EncryptedSharedPreferences fora da Main Thread para abertura instantânea
@@ -151,13 +155,14 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
     fun handleOAuthCallback(code: String, localState: String?) {
         viewModelScope.launch {
             sessionStore.ensureLoaded()
-            if (!sessionStore.consumeOAuthState(localState)) {
+            val pkceVerifier = sessionStore.consumeOAuthState(localState)
+            if (pkceVerifier == null) {
                 _uiState.update { it.copy(loading = false, errorMessage = "Sessão de login inválida ou expirada. Tente entrar novamente.") }
                 return@launch
             }
             _uiState.update { it.copy(loading = true, errorMessage = null) }
             try {
-                val exchange = api.exchangeAuthCode(code)
+                val exchange = api.exchangeAuthCode(code, pkceVerifier)
                 sessionStore.saveAuth(exchange)
                 _uiState.update {
                     it.copy(
@@ -266,10 +271,14 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
                 val userData = userDataDeferred.await()
                 val runtime = runtimeDeferred.await()
                 val history = historyDeferred.await()
+                val baseSettings = userData.settings ?: VigiaSettings()
+                val syncedSettings = baseSettings.copy(
+                    monitoring = baseSettings.monitoring.copy(intervalSeconds = runtime.monitoring.intervalSeconds),
+                )
                 _uiState.update {
                     it.copy(
                         products = userData.products,
-                        settings = userData.settings ?: VigiaSettings(),
+                        settings = syncedSettings,
                         dataVersion = userData.version,
                         runtimeByProductId = runtime.runtime.associateBy { r -> r.productId },
                         pcs = runtime.pcs,
@@ -382,6 +391,17 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
             }
             val current = _uiState.value.products.toMutableList()
             val prev = existingId?.let { id -> current.firstOrNull { it.id == id } }
+            val otherStoreProducts = current.filter { it.store == store && it.id != existingId }
+            if (otherStoreProducts.size >= 10) {
+                val label = if (store == "amazon") "Amazon" else "Mercado Livre"
+                _uiState.update { it.copy(errorMessage = "O limite desta plataforma ($label) é de 10 produtos.") }
+                return@launch
+            }
+            val newCode = StoreDetector.extractProductCode(store, url)
+            if (newCode != null && otherStoreProducts.any { StoreDetector.extractProductCode(it.store, it.url) == newCode }) {
+                _uiState.update { it.copy(errorMessage = "Este anúncio ($newCode) já está cadastrado.") }
+                return@launch
+            }
             val item = ProductItem(
                 id = existingId ?: UUID.randomUUID().toString(),
                 store = store,
@@ -453,7 +473,7 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             try {
                 val manifest = api.getLatestAndroidUpdate()
-                if (manifest.available && manifest.version != null && manifest.version != BuildConfig.VERSION_NAME) {
+                if (manifest.available && manifest.version != null && SemverUtils.compareSemver(manifest.version, BuildConfig.VERSION_NAME) > 0) {
                     _uiState.update {
                         it.copy(
                             availableUpdate = manifest,
@@ -552,12 +572,32 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun onAppForeground() {
+        appInForeground = true
+        if (sessionStore.sessionToken != null && sessionStore.paired) {
+            refreshAll()
+            if (sseCall == null) startSse()
+        }
+    }
+
+    fun onAppBackground() {
+        appInForeground = false
+        stopSse()
+    }
+
     private fun startSse() {
         stopSse()
+        if (!appInForeground) return
         sseCall = api.openSseStream(
             onEvent = { eventName, rawData ->
                 // Aplica eventos frequentes direto em memória (zero round-trip HTTP extra!)
                 when (eventName) {
+                    "connected" -> {
+                        if (sseConnectedOnce) {
+                            refreshAll()
+                        }
+                        sseConnectedOnce = true
+                    }
                     "runtime_updated" -> {
                         runCatching {
                             val ev = api.json.decodeFromString<SseRuntimeUpdatedEvent>(rawData)
@@ -600,10 +640,30 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
             },
             onClosed = {
                 sseReconnectJob?.cancel()
+                if (!appInForeground) return@openSseStream
                 sseReconnectJob = viewModelScope.launch {
                     delay(4_000)
-                    if (sessionStore.sessionToken != null && sessionStore.paired) {
+                    if (appInForeground && sessionStore.sessionToken != null && sessionStore.paired) {
                         startSse()
+                    }
+                }
+            },
+            onAuthError = { statusCode ->
+                stopSse()
+                if (statusCode == 401) {
+                    _uiState.update {
+                        VigiaUiState(
+                            initializing = false,
+                            vpsUrl = sessionStore.vpsUrl,
+                            errorMessage = "Sessão revogada ou dispositivo desconectado pelo computador.",
+                        )
+                    }
+                } else if (statusCode == 403) {
+                    _uiState.update {
+                        it.copy(
+                            paired = false,
+                            errorMessage = "Pareamento necessário. Leia o QR Code gerado no computador.",
+                        )
                     }
                 }
             },

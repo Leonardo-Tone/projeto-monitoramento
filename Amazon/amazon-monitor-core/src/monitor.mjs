@@ -47,7 +47,7 @@ export function calcularProximoSlot(inicioMs, agoraMs, intervaloMs, proximoIndic
 }
 
 export class Monitor extends EventEmitter {
-    constructor({ config, store, consultar, coletarCiclo = coletar => coletar(), clock = () => performance.now(), sleep = dormir }) {
+    constructor({ config, store, consultar, coletarCiclo = coletar => coletar(), clock = () => performance.now(), sleep = dormir, getIntervalMs = null }) {
         if (typeof consultar !== "function") {
             throw new Error("Monitor precisa receber a função consultar (porta AOD)");
         }
@@ -58,6 +58,7 @@ export class Monitor extends EventEmitter {
         this.coletarCiclo = coletarCiclo;
         this.clock = clock;
         this.sleep = sleep;
+        this.getIntervalMs = getIntervalMs;
         this.estado = null;
         this.rodando = false;
         this.motivoParada = null;
@@ -240,8 +241,15 @@ export class Monitor extends EventEmitter {
         await this.preparar();
         const produtosAtivos = this.config.products.filter(p => p.enabled);
         if (!produtosAtivos.length) throw new Error("Nenhum produto habilitado");
-        const intervaloMs = this.config.intervalSeconds * 1000;
-        const inicio = this.clock();
+        const resolverIntervaloMs = () => {
+            if (typeof this.getIntervalMs === "function") {
+                const raw = Number(this.getIntervalMs());
+                if (Number.isFinite(raw) && raw >= 10_000 && raw <= 120_000) return Math.round(raw);
+            }
+            return this.config.intervalSeconds * 1000;
+        };
+        let intervaloMs = resolverIntervaloMs();
+        let inicio = this.clock();
         const fim = seconds === Infinity ? Infinity : inicio + seconds * 1000;
         this.rodando = true;
         this.motivoParada = null;
@@ -279,6 +287,15 @@ export class Monitor extends EventEmitter {
                 this.emit("schedule", { tipo: "CICLO_LENTO", ciclo,
                     duracaoMs: resultado.duracaoMs, intervaloMs });
                 // Não para o serviço por uma demora isolada.
+            }
+            const proximoIntervaloMs = resolverIntervaloMs();
+            if (proximoIntervaloMs !== intervaloMs) {
+                intervaloMs = proximoIntervaloMs;
+                this.config.intervalSeconds = Math.round(intervaloMs / 1000);
+                inicio = this.clock();
+                slot = 1;
+                this.emit("status", { status: "RODANDO", produtos: produtosAtivos.length, intervalSeconds: this.config.intervalSeconds });
+                continue;
             }
             const proximo = slot + 1;
             const novoSlot = calcularProximoSlot(inicio, this.clock(), intervaloMs, proximo);

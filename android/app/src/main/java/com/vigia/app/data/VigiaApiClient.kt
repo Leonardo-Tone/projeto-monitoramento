@@ -39,9 +39,10 @@ class VigiaApiClient(
     private val downloadClient = HttpClients.downloadClient
 
     fun buildGoogleLoginUrl(): String {
-        val localState = sessionStore.issueOAuthState()
-        val callback = URLEncoder.encode("vigia://auth/callback?local_state=$localState", "UTF-8")
-        return "${sessionStore.vpsUrl}/auth/google/start?callback=$callback"
+        val oauthParams = sessionStore.issueOAuthState()
+        val callback = URLEncoder.encode("vigia://auth/callback?local_state=${oauthParams.state}", "UTF-8")
+        val challenge = URLEncoder.encode(oauthParams.codeChallenge, "UTF-8")
+        return "${sessionStore.vpsUrl}/auth/google/start?callback=$callback&client_challenge=$challenge&client_challenge_method=S256"
     }
 
     private suspend fun executeJson(
@@ -81,11 +82,12 @@ class VigiaApiClient(
         }
     }
 
-    suspend fun exchangeAuthCode(code: String): AuthExchangeResponse {
+    suspend fun exchangeAuthCode(code: String, clientVerifier: String? = null): AuthExchangeResponse {
         val payload = buildJsonObject {
             put("code", code)
             put("deviceLabel", "${Build.MANUFACTURER} ${Build.MODEL}".trim())
             put("deviceType", "android")
+            if (!clientVerifier.isNullOrBlank()) put("clientVerifier", clientVerifier)
         }
         val raw = executeJson("/api/auth/exchange", method = "POST", bodyJson = payload.toString(), auth = false)
         return json.decodeFromString(raw)
@@ -224,7 +226,11 @@ class VigiaApiClient(
         sessionStore.clearSession()
     }
 
-    fun openSseStream(onEvent: (eventName: String, data: String) -> Unit, onClosed: () -> Unit): Call? {
+    fun openSseStream(
+        onEvent: (eventName: String, data: String) -> Unit,
+        onClosed: () -> Unit,
+        onAuthError: (statusCode: Int) -> Unit = {},
+    ): Call? {
         val token = sessionStore.sessionToken ?: return null
         val request = Request.Builder()
             .url("${sessionStore.vpsUrl}/api/events/stream")
@@ -235,12 +241,22 @@ class VigiaApiClient(
         val call = sseClient.newCall(request)
         call.enqueue(object : okhttp3.Callback {
             override fun onFailure(call: Call, e: IOException) {
-                onClosed()
+                if (!call.isCanceled()) onClosed()
             }
 
             override fun onResponse(call: Call, response: okhttp3.Response) {
                 response.use { res ->
                     if (!res.isSuccessful) {
+                        if (res.code == 401) {
+                            sessionStore.clearSession()
+                            onAuthError(401)
+                            return
+                        }
+                        if (res.code == 403) {
+                            sessionStore.paired = false
+                            onAuthError(403)
+                            return
+                        }
                         onClosed()
                         return
                     }

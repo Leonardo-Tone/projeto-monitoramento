@@ -369,3 +369,114 @@ test('PC reconciles remote Android start/stop via heartbeat even when SSE is una
     await rm(tmpData, { recursive: true, force: true });
   }
 });
+
+test('Regression F-01 & F-02: PC applies remote config_updated while monitoring and resolves 409 conflict without losing mobile edits', async () => {
+  const tmpData = await mkdtemp(join(tmpdir(), 'vigia-f01-f02-'));
+  const pcDataDir = join(tmpData, 'pc-data');
+  await mkdir(pcDataDir, { recursive: true });
+  const vps = createVpsServer({ dbPath: ':memory:', adminEmails: ['sync@example.com'], rateLimit: { enabled: false } });
+  await new Promise(resolve => vps.server.listen(0, '127.0.0.1', resolve));
+  const vpsUrl = `http://127.0.0.1:${vps.server.address().port}`;
+  let app = null;
+
+  try {
+    const owner = vps.db.upsertUser({
+      email: 'sync@example.com',
+      googleSub: 'sub-sync',
+      name: 'Sync Owner',
+      picture: '',
+      role: 'admin',
+    });
+    const pcSession = vps.db.createSession(owner.id, { deviceLabel: 'PC Sync', deviceType: 'desktop' });
+    await writeFile(join(pcDataDir, 'auth-session.json'), JSON.stringify({
+      sessionToken: pcSession.token,
+      user: { id: owner.id, email: owner.email, name: owner.name, role: owner.role },
+      lastVerifiedAt: new Date().toISOString(),
+    }));
+
+    const adapters = {
+      amazon: async ({ signal, onStatus }) => {
+        onStatus('running', 'Mock Amazon running');
+        await new Promise(resolve => {
+          if (signal.aborted) return resolve();
+          signal.addEventListener('abort', resolve, { once: true });
+        });
+      },
+      ml: async ({ signal }) => {
+        await new Promise(resolve => {
+          if (signal.aborted) return resolve();
+          signal.addEventListener('abort', resolve, { once: true });
+        });
+      },
+    };
+
+    app = await createApplication({
+      dataDirectory: pcDataDir,
+      vpsUrl,
+      adapters,
+      enableRealtimeSse: true,
+      heartbeatIntervalMs: 0,
+      notifier: async () => {},
+    });
+    app.server.listen(0, '127.0.0.1');
+    await once(app.server, 'listening');
+    const localUrl = `http://127.0.0.1:${app.server.address().port}`;
+    const state = await (await fetch(`${localUrl}/api/state`)).json();
+    const localHeaders = { 'Content-Type': 'application/json', 'X-Vigia-Token': state.token };
+
+    // Adiciona produto inicial no PC e inicia monitoramento
+    await fetch(`${localUrl}/api/products`, {
+      method: 'POST',
+      headers: localHeaders,
+      body: JSON.stringify({ store: 'amazon', name: 'Prod PC', url: 'https://www.amazon.com.br/dp/B000000011', target: 100 }),
+    });
+    await fetch(`${localUrl}/api/monitor/start`, { method: 'POST', headers: localHeaders, body: '{}' });
+    assert.equal((await (await fetch(`${localUrl}/api/state`)).json()).running, true);
+
+    // Enquanto o PC está monitorando, outro dispositivo (celular) adiciona um 2º produto na VPS
+    const pcAuthHeaders = { Authorization: `Bearer ${pcSession.token}`, 'Content-Type': 'application/json' };
+    const currentRemote = await (await fetch(`${vpsUrl}/api/user/data`, { headers: pcAuthHeaders })).json();
+    const mobileAdded = [
+      ...currentRemote.products,
+      { id: 'mobile-prod-2', store: 'amazon', name: 'Prod Celular', url: 'https://www.amazon.com.br/dp/B000000022', target: 200, quantity: 1, alert: true, auto: false },
+    ];
+    const putMobile = await fetch(`${vpsUrl}/api/user/data`, {
+      method: 'PUT',
+      headers: pcAuthHeaders,
+      body: JSON.stringify({ products: mobileAdded, settings: currentRemote.settings, baseVersion: currentRemote.version }),
+    });
+    assert.equal(putMobile.status, 200);
+
+    // F-02: PC deve aplicar o config_updated via SSE mesmo estando com running === true
+    const deadline = Date.now() + 3000;
+    let pcProducts = [];
+    while (Date.now() < deadline) {
+      pcProducts = (await (await fetch(`${localUrl}/api/state`)).json()).products;
+      if (pcProducts.some(p => p.id === 'mobile-prod-2')) break;
+      await new Promise(r => setTimeout(r, 30));
+    }
+    assert.ok(pcProducts.some(p => p.id === 'mobile-prod-2'), 'PC deveria aplicar produto adicionado pelo celular mesmo com monitoramento ativo');
+
+    // F-01: se o celular atualizar novamente e o PC tentar push com baseVersion antigo, não pode sobrescrever
+    const afterRemote = await (await fetch(`${vpsUrl}/api/user/data`, { headers: pcAuthHeaders })).json();
+    const putMobile3 = await fetch(`${vpsUrl}/api/user/data`, {
+      method: 'PUT',
+      headers: pcAuthHeaders,
+      body: JSON.stringify({
+        products: [...afterRemote.products, { id: 'mobile-prod-3', store: 'amazon', name: 'Prod Celular 3', url: 'https://www.amazon.com.br/dp/B000000033', target: 300, quantity: 1, alert: false, auto: false }],
+        settings: afterRemote.settings,
+        baseVersion: afterRemote.version,
+      }),
+    });
+    assert.equal(putMobile3.status, 200);
+
+    await assert.rejects(
+      app.authClient.pushUserData({ products: currentRemote.products, settings: currentRemote.settings, baseVersion: currentRemote.version }),
+      err => err.status === 409 && Boolean(err.conflictData),
+    );
+  } finally {
+    if (app) await app.close();
+    await vps.close();
+    await rm(tmpData, { recursive: true, force: true });
+  }
+});

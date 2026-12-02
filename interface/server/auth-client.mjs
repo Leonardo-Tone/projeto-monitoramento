@@ -198,6 +198,11 @@ export class AuthClient {
       }
       const err = new Error(data.error || `Erro HTTP ${res.status} no servidor VPS.`);
       err.status = res.status;
+      if (data.code) err.code = data.code;
+      if (res.status === 409) {
+        err.currentVersion = data.currentVersion ?? null;
+        err.conflictData = data.data ?? null;
+      }
       if (res.status >= 500) err.networkError = true;
       throw err;
     }
@@ -206,11 +211,11 @@ export class AuthClient {
     return data;
   }
 
-  async completeCallback(code) {
+  async completeCallback(code, clientVerifier = null) {
     const data = await this.request('/api/auth/exchange', {
       method: 'POST',
       auth: false,
-      body: { code, deviceLabel: hostname() },
+      body: { code, deviceLabel: hostname(), ...(clientVerifier ? { clientVerifier } : {}) },
     });
     const nowIso = new Date(this.now()).toISOString();
     await this.saveSession({
@@ -290,14 +295,18 @@ export class AuthClient {
     }
   }
 
-  async pushUserData({ products, settings }) {
+  async pushUserData({ products, settings, baseVersion = null }) {
     if (!this.authenticated) return null;
     this.syncStatus = 'syncing';
     this.lastSyncError = null;
     try {
       const data = await this.request('/api/user/data', {
         method: 'PUT',
-        body: { products, settings },
+        body: {
+          products,
+          settings,
+          ...(baseVersion !== null && baseVersion !== undefined ? { baseVersion } : {}),
+        },
       });
       this.pendingSync = false;
       await this.saveSession({ ...this.session, pendingSync: false, lastVerifiedAt: new Date(this.now()).toISOString() });
@@ -305,6 +314,11 @@ export class AuthClient {
       this.lastSyncedAt = data.updatedAt ?? new Date(this.now()).toISOString();
       return data;
     } catch (err) {
+      if (err.status === 409) {
+        this.syncStatus = 'error';
+        this.lastSyncError = err.message;
+        throw err;
+      }
       if (err.networkError && this.isWithinOfflineGrace()) {
         this.offlineMode = true;
         this.pendingSync = true;
@@ -395,11 +409,19 @@ export class AuthClient {
     });
   }
 
-  async sendPcHeartbeat({ pcId, name, appVersion, profilesStatus, lastCycleAt = null }) {
+  async sendPcHeartbeat({ pcId, name, appVersion, profilesStatus, lastCycleAt = null, monitoringRunning = null, shopsStatus = null }) {
     if (!this.authenticated) return null;
     return this.request('/api/pcs/heartbeat', {
       method: 'POST',
-      body: { pcId, name, appVersion, profilesStatus, ...(lastCycleAt ? { lastCycleAt } : {}) },
+      body: {
+        pcId,
+        name,
+        appVersion,
+        profilesStatus,
+        ...(lastCycleAt ? { lastCycleAt } : {}),
+        ...(typeof monitoringRunning === 'boolean' ? { monitoringRunning } : {}),
+        ...(shopsStatus && typeof shopsStatus === 'object' ? { shopsStatus } : {}),
+      },
     });
   }
 

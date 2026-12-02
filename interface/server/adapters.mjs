@@ -47,7 +47,7 @@ export function summarizeCycleOutcome(entries) {
   return {ids:okIds,ok:okIds.length>0&&!hasBlockingFailure};
 }
 
-export async function startAmazon({projectRoot,dataDirectory,products,signal,onResult,onEvent,onStatus,onCycle=()=>{},onDiagnostic=()=>{},consultar=null,settings,withMonitoringRead=work=>work(),getProducts=null,registerRecheck=()=>{},onCaptcha=null,intervalSeconds=15,initialDelayMs=0}) {
+export async function startAmazon({projectRoot,dataDirectory,products,signal,onResult,onEvent,onStatus,onCycle=()=>{},onDiagnostic=()=>{},consultar=null,settings,withMonitoringRead=work=>work(),getProducts=null,registerRecheck=()=>{},onCaptcha=null,intervalSeconds=15,getIntervalMs=null,initialDelayMs=0}) {
   if(signal.aborted)return;
   const safeIntervalSec=Math.max(15,Math.min(120,Math.round(Number(intervalSeconds)||15)));
   const safeInitialDelayMs=Math.max(0,Math.round(Number(initialDelayMs)||0));
@@ -125,6 +125,7 @@ export async function startAmazon({projectRoot,dataDirectory,products,signal,onR
     config,store,sleep,
     consultar:consultarFn,
     coletarCiclo:collect=>withMonitoringRead(()=>transport?collectAmazon(collect):collect()),
+    getIntervalMs,
   });
   let byAsin=new Map(products.map(p=>[p.code,p]));
   let pendingCycle=null;
@@ -216,7 +217,7 @@ export async function startAmazon({projectRoot,dataDirectory,products,signal,onR
   });
   monitor.on('event',e=>onEvent({id:e.id,productId:byAsin.get(e.asin)?.id,type:e.tipo,at:e.horario}));
   monitor.on('cycle',()=>{pendingCycle=summarizeCycleOutcome(cycleEntries);});
-  monitor.on('status',e=>{if(e.status==='RODANDO')onStatus('running',runningMessage);else if(e.status==='INTERROMPIDO'&&!signal.aborted)onStatus('error',e.motivo??'Monitor interrompido.');});
+  monitor.on('status',e=>{if(e.status==='RODANDO'){const sec=Number(e.intervalSeconds)||safeIntervalSec;onStatus('running',`Monitoramento ativo · atualizações a cada ${sec} s`);}else if(e.status==='INTERROMPIDO'&&!signal.aborted)onStatus('error',e.motivo??'Monitor interrompido.');});
   const abort=()=>monitor.parar('PARADA_MANUAL');
   signal.addEventListener('abort',abort,{once:true});
   try {

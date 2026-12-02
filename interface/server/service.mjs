@@ -48,7 +48,7 @@ export class MonitoringService {
 
     this.purchases=new PurchaseManager({registry,save,projectRoot,dataDirectory,runner:purchaseRunner,getSettings:()=>this.settings,getProducts:()=>registry.products,
 
-      getExpectedStores:()=>['amazon','ml'].filter(store=>registry.products.some(p=>p.store===store)),isPurchaseProfileOpen:()=>['amazon/purchase','ml/purchase'].some(key=>this.logins.has(key)||this.loginTasks.has(key)),notify:notice=>this.notify(notice),onProductsDisarmed:()=>this.onProductsDisarmed?.(),claimPurchase,completePurchaseClaim,pauseMonitoring:signal=>this.monitorGate.pause(signal)});
+      getExpectedStores:()=>['amazon','ml'].filter(store=>registry.products.some(p=>p.store===store)),isPurchaseProfileOpen:()=>['amazon/purchase','ml/purchase'].some(key=>this.logins.has(key)||this.loginTasks.has(key)),notify:notice=>this.notify(notice),onProductsDisarmed:ids=>this.onProductsDisarmed?.(ids),claimPurchase,completePurchaseClaim,pauseMonitoring:signal=>this.monitorGate.pause(signal)});
 
   }
 

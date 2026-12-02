@@ -205,6 +205,18 @@ export function openDatabase(dbPath) {
   try {
     db.exec("ALTER TABLE pc_devices ADD COLUMN last_cycle_at_json TEXT NOT NULL DEFAULT '{}'");
   } catch {}
+  try {
+    db.exec("ALTER TABLE oauth_states ADD COLUMN client_challenge TEXT NOT NULL DEFAULT ''");
+  } catch {}
+  try {
+    db.exec("ALTER TABLE auth_codes ADD COLUMN client_challenge TEXT NOT NULL DEFAULT ''");
+  } catch {}
+  try {
+    db.exec("ALTER TABLE pc_devices ADD COLUMN monitoring_running INTEGER NOT NULL DEFAULT 0");
+  } catch {}
+  try {
+    db.exec("ALTER TABLE pc_devices ADD COLUMN shops_status_json TEXT NOT NULL DEFAULT '{}'");
+  } catch {}
 
   const nowIso = () => new Date().toISOString();
 
@@ -313,9 +325,10 @@ export function openDatabase(dbPath) {
       return row ?? null;
     },
 
-    createOAuthState({ codeVerifier, callbackUrl, ttlSeconds = 600 }) {
+    createOAuthState({ codeVerifier, callbackUrl, clientChallenge = '', ttlSeconds = 600 }) {
       const state = randomBytes(24).toString('base64url');
       const now = Date.now();
+      const safeChallenge = String(clientChallenge ?? '').trim().slice(0, 128);
       db.prepare('DELETE FROM oauth_states WHERE expires_at < ?').run(new Date(now).toISOString());
       db.prepare(`
         DELETE FROM oauth_states
@@ -326,14 +339,14 @@ export function openDatabase(dbPath) {
         )
       `).run();
       db.prepare(`
-        INSERT INTO oauth_states (state, code_verifier, callback_url, created_at, expires_at)
-        VALUES (?, ?, ?, ?, ?)
-      `).run(state, codeVerifier, callbackUrl, new Date(now).toISOString(), new Date(now + ttlSeconds * 1000).toISOString());
+        INSERT INTO oauth_states (state, code_verifier, callback_url, client_challenge, created_at, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).run(state, codeVerifier, callbackUrl, safeChallenge, new Date(now).toISOString(), new Date(now + ttlSeconds * 1000).toISOString());
       return state;
     },
 
     consumeOAuthState(state) {
-      const row = db.prepare('SELECT state, code_verifier AS codeVerifier, callback_url AS callbackUrl, expires_at AS expiresAt FROM oauth_states WHERE state = ?').get(state);
+      const row = db.prepare('SELECT state, code_verifier AS codeVerifier, callback_url AS callbackUrl, client_challenge AS clientChallenge, expires_at AS expiresAt FROM oauth_states WHERE state = ?').get(state);
       if (!row) return null;
       db.prepare('DELETE FROM oauth_states WHERE state = ?').run(state);
       if (Date.parse(row.expiresAt) < Date.now()) return null;
@@ -343,24 +356,26 @@ export function openDatabase(dbPath) {
     createAuthCode(userId, options = {}) {
       const ttlSeconds = typeof options === 'number' ? options : (options?.ttlSeconds ?? 60);
       const safeType = options?.deviceType === 'android' ? 'android' : 'desktop';
+      const safeChallenge = String(options?.clientChallenge ?? '').trim().slice(0, 128);
       const code = randomBytes(32).toString('base64url');
       const now = Date.now();
       db.prepare('DELETE FROM auth_codes WHERE expires_at < ?').run(new Date(now).toISOString());
       db.prepare(`
-        INSERT INTO auth_codes (code, user_id, device_type, created_at, expires_at)
-        VALUES (?, ?, ?, ?, ?)
-      `).run(code, userId, safeType, new Date(now).toISOString(), new Date(now + ttlSeconds * 1000).toISOString());
+        INSERT INTO auth_codes (code, user_id, device_type, client_challenge, created_at, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).run(code, userId, safeType, safeChallenge, new Date(now).toISOString(), new Date(now + ttlSeconds * 1000).toISOString());
       return code;
     },
 
     consumeAuthCode(code) {
-      const row = db.prepare('SELECT code, user_id AS userId, device_type AS deviceType, expires_at AS expiresAt FROM auth_codes WHERE code = ?').get(code);
+      const row = db.prepare('SELECT code, user_id AS userId, device_type AS deviceType, client_challenge AS clientChallenge, expires_at AS expiresAt FROM auth_codes WHERE code = ?').get(code);
       if (!row) return null;
       db.prepare('DELETE FROM auth_codes WHERE code = ?').run(code);
       if (Date.parse(row.expiresAt) < Date.now()) return null;
       return {
         userId: row.userId,
         deviceType: row.deviceType === 'android' ? 'android' : 'desktop',
+        clientChallenge: row.clientChallenge || '',
       };
     },
 
@@ -484,7 +499,7 @@ export function openDatabase(dbPath) {
 
     // --- PCs & Heartbeat ---
 
-    upsertPcHeartbeat(userId, { pcId, name = '', appVersion = '', profilesStatus = {}, lastCycleAt = null }) {
+    upsertPcHeartbeat(userId, { pcId, name = '', appVersion = '', profilesStatus = {}, lastCycleAt = null, monitoringRunning = null, shopsStatus = null }) {
       const safePcId = String(pcId ?? '').trim().slice(0, 100);
       if (!safePcId) throw new Error('pcId é obrigatório.');
       const now = nowIso();
@@ -499,50 +514,68 @@ export function openDatabase(dbPath) {
         }
         return JSON.stringify(clean);
       };
-      const existing = db.prepare('SELECT pc_id, user_id AS userId, profiles_status_json AS profilesStatusJson, last_cycle_at_json AS lastCycleAtJson, last_seen_at AS lastSeenAt FROM pc_devices WHERE pc_id = ?').get(safePcId);
+      const sanitizeShopsStatus = (obj) => {
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+        const clean = {};
+        for (const k of ['amazon', 'ml']) {
+          if (obj[k] && typeof obj[k] === 'object') {
+            clean[k] = {
+              status: String(obj[k].status ?? 'stopped').slice(0, 30),
+              message: String(obj[k].message ?? '').slice(0, 200),
+            };
+          }
+        }
+        return JSON.stringify(clean);
+      };
+      const existing = db.prepare('SELECT pc_id, user_id AS userId, profiles_status_json AS profilesStatusJson, last_cycle_at_json AS lastCycleAtJson, monitoring_running AS monitoringRunning, shops_status_json AS shopsStatusJson, last_seen_at AS lastSeenAt FROM pc_devices WHERE pc_id = ?').get(safePcId);
       if (existing && existing.userId !== userId) {
         throw new Error('Este pcId pertence a outro usuário.');
       }
       const lastCycleJson = sanitizeLastCycle(lastCycleAt) ?? existing?.lastCycleAtJson ?? '{}';
+      const shopsStatusJson = sanitizeShopsStatus(shopsStatus) ?? existing?.shopsStatusJson ?? '{}';
+      const nextRunningFlag = typeof monitoringRunning === 'boolean' ? (monitoringRunning ? 1 : 0) : (existing?.monitoringRunning ?? 0);
       const wasOnline = existing ? (Date.now() - Date.parse(existing.lastSeenAt)) <= 90_000 : false;
-      const profilesChanged = !existing || existing.profilesStatusJson !== profilesJson;
+      const profilesChanged = !existing || existing.profilesStatusJson !== profilesJson || existing.shopsStatusJson !== shopsStatusJson || existing.monitoringRunning !== nextRunningFlag;
       if (existing) {
         db.prepare(`
           UPDATE pc_devices
-          SET name = ?, app_version = ?, profiles_status_json = ?, last_cycle_at_json = ?, last_seen_at = ?
+          SET name = ?, app_version = ?, profiles_status_json = ?, last_cycle_at_json = ?, monitoring_running = ?, shops_status_json = ?, last_seen_at = ?
           WHERE pc_id = ?
-        `).run(safeName || safePcId, safeVersion, profilesJson, lastCycleJson, now, safePcId);
+        `).run(safeName || safePcId, safeVersion, profilesJson, lastCycleJson, nextRunningFlag, shopsStatusJson, now, safePcId);
       } else {
         const countRow = db.prepare('SELECT COUNT(*) AS count FROM pc_devices WHERE user_id = ?').get(userId);
         if ((countRow?.count ?? 0) >= 20) {
           throw new Error('Limite máximo de 20 computadores por conta atingido.');
         }
         db.prepare(`
-          INSERT INTO pc_devices (pc_id, user_id, name, app_version, profiles_status_json, last_cycle_at_json, last_seen_at, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(safePcId, userId, safeName || safePcId, safeVersion, profilesJson, lastCycleJson, now, now);
+          INSERT INTO pc_devices (pc_id, user_id, name, app_version, profiles_status_json, last_cycle_at_json, monitoring_running, shops_status_json, last_seen_at, created_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(safePcId, userId, safeName || safePcId, safeVersion, profilesJson, lastCycleJson, nextRunningFlag, shopsStatusJson, now, now);
       }
-      // Remove registros antigos OFFLINE com o mesmo nome (ex: reinstalação ou troca dev <-> desktop no mesmo PC)
+      // Remove registros antigos OFFLINE há mais de 7 dias com o mesmo nome (evita apagar outro PC em oscilações rápidas)
       if (safeName) {
-        const staleCutoff = new Date(Date.now() - 90_000).toISOString();
+        const staleCutoff = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
         db.prepare(`
           DELETE FROM pc_devices
           WHERE user_id = ? AND pc_id != ? AND LOWER(name) = LOWER(?) AND last_seen_at < ?
         `).run(userId, safePcId, safeName, staleCutoff);
       }
+      const reconciled = typeof monitoringRunning === 'boolean' ? this.reconcileStaleRunningState(userId) : { reconciled: false };
       return {
         pcId: safePcId,
         becameOnline: !wasOnline,
         profilesChanged,
+        reconciledRunning: reconciled.reconciled,
         pcs: this.listPcs(userId),
-        schedule: this.computeMonitoringSchedule(userId),
+        schedule: reconciled.schedule ?? this.computeMonitoringSchedule(userId),
       };
     },
 
     listPcs(userId, { onlineWindowMs = 90_000, nowMs = Date.now() } = {}) {
       const rows = db.prepare(`
         SELECT pc_id AS pcId, name, app_version AS appVersion, profiles_status_json AS profilesStatusJson,
-               last_cycle_at_json AS lastCycleAtJson, last_seen_at AS lastSeenAt, created_at AS createdAt
+               last_cycle_at_json AS lastCycleAtJson, monitoring_running AS monitoringRunning,
+               shops_status_json AS shopsStatusJson, last_seen_at AS lastSeenAt, created_at AS createdAt
         FROM pc_devices
         WHERE user_id = ?
         ORDER BY created_at ASC, pc_id ASC
@@ -554,17 +587,32 @@ export function openDatabase(dbPath) {
         try { profilesStatus = JSON.parse(row.profilesStatusJson); } catch {}
         let lastCycleAt = {};
         try { lastCycleAt = JSON.parse(row.lastCycleAtJson || '{}'); } catch {}
+        let shopsStatus = {};
+        try { shopsStatus = JSON.parse(row.shopsStatusJson || '{}'); } catch {}
         return {
           pcId: row.pcId,
           name: row.name,
           appVersion: row.appVersion,
           profilesStatus,
           lastCycleAt,
+          monitoringRunning: Boolean(row.monitoringRunning),
+          shopsStatus,
           online,
           lastSeenAt: row.lastSeenAt,
           createdAt: row.createdAt,
         };
       });
+    },
+
+    reconcileStaleRunningState(userId, { graceMs = 20_000, nowMs = Date.now() } = {}) {
+      const state = this.getMonitoringStateRow(userId);
+      if (!state.running) return { reconciled: false };
+      if (state.epochMs && (nowMs - state.epochMs) < graceMs) return { reconciled: false };
+      const onlinePcs = this.listPcs(userId, { nowMs }).filter(pc => pc.online);
+      if (onlinePcs.length === 0) return { reconciled: false };
+      if (onlinePcs.some(pc => pc.monitoringRunning)) return { reconciled: false };
+      const schedule = this.setMonitoringState(userId, { running: false, updatedBy: 'system-reconcile' });
+      return { reconciled: true, schedule };
     },
 
     // --- Controle de Monitoramento e Defasagem Multi-PC ---
@@ -637,7 +685,22 @@ export function openDatabase(dbPath) {
           updated_at = excluded.updated_at,
           updated_by = excluded.updated_by
       `).run(userId, nextRunning ? 1 : 0, nextInterval, nextEpochMs, nowStr, String(updatedBy).slice(0, 100));
-      return this.computeMonitoringSchedule(userId, { nowMs });
+      let settingsSynced = false;
+      if (nextInterval !== current.intervalSeconds) {
+        const ud = this.getUserData(userId);
+        if (ud.exists) {
+          const nextSettings = {
+            ...(ud.settings && typeof ud.settings === 'object' ? ud.settings : {}),
+            monitoring: {
+              ...(ud.settings?.monitoring && typeof ud.settings.monitoring === 'object' ? ud.settings.monitoring : {}),
+              intervalSeconds: nextInterval,
+            },
+          };
+          this.saveUserData(userId, { products: ud.products, settings: nextSettings });
+          settingsSynced = true;
+        }
+      }
+      return { ...this.computeMonitoringSchedule(userId, { nowMs }), settingsSynced };
     },
 
     // --- Pareamento QR Code e Dispositivos Móveis ---

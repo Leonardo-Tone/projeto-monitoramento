@@ -1,9 +1,7 @@
 package com.vigia.app.data
 
 import android.content.Context
-import okhttp3.Cache
 import okhttp3.OkHttpClient
-import java.io.File
 import java.util.concurrent.TimeUnit
 
 object HttpClients {
@@ -13,7 +11,8 @@ object HttpClients {
     val sseClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(12, TimeUnit.SECONDS)
-            .readTimeout(0, TimeUnit.SECONDS)
+            // VPS envia keepalive a cada 25s; 65s detecta conexões zumbis automaticamente
+            .readTimeout(65, TimeUnit.SECONDS)
             .build()
     }
 
@@ -26,10 +25,9 @@ object HttpClients {
             .build()
     }
 
-    fun apiClient(context: Context): OkHttpClient {
+    fun apiClient(@Suppress("UNUSED_PARAMETER") context: Context): OkHttpClient {
         return sharedApiClient ?: synchronized(this) {
             sharedApiClient ?: OkHttpClient.Builder()
-                .cache(Cache(File(context.applicationContext.cacheDir, "http_cache"), 15L * 1024L * 1024L))
                 .connectTimeout(12, TimeUnit.SECONDS)
                 .readTimeout(20, TimeUnit.SECONDS)
                 .writeTimeout(20, TimeUnit.SECONDS)

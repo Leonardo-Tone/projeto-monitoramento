@@ -114,3 +114,36 @@ test("404 em produtos isolados mantém radar e ciclos ativos, atualizando cada c
     assert.equal(estado.products.B0HGNQ3HJJ.lastError.blocking, false);
     assert.equal(config.products.length, 10);
 });
+
+test("Regression F-08: Monitor atualiza intervalSeconds dinamicamente via getIntervalMs durante execução", async () => {
+    const config = { intervalSeconds: 15, maxConcurrency: 1, timeoutMs: 12000,
+        maxConsecutiveFailures: 3, products: [produto()] };
+    const estado = { schemaVersion: 1, products: {}, outbox: [] };
+    const store = {
+        async iniciar() { return estado; },
+        async observar() {}, async evento() {}, async salvar() {}, async publicarPendentes() { return []; }
+    };
+    let agora = 0;
+    let intervaloAtualMs = 15_000;
+    const pausas = [];
+    const monitor = new Monitor({
+        config,
+        store,
+        consultar: async () => dados(36),
+        clock: () => agora,
+        getIntervalMs: () => intervaloAtualMs,
+        sleep: async ms => {
+            pausas.push(ms);
+            agora += ms;
+            if (pausas.length >= 2) monitor.parar("FIM_TESTE");
+        },
+    });
+    let ciclos = 0;
+    monitor.on("cycle", () => {
+        ciclos++;
+        if (ciclos === 1) intervaloAtualMs = 45_000;
+    });
+    await monitor.executar({ seconds: Infinity });
+    assert.equal(config.intervalSeconds, 45);
+    assert.equal(pausas[0], 45_000);
+});

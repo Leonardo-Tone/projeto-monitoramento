@@ -144,36 +144,51 @@ class SessionStore private constructor(private val appContext: Context) {
             .remove(KEY_USER_NAME)
             .remove(KEY_OAUTH_STATE)
             .remove(KEY_OAUTH_STATE_EXPIRES)
+            .remove(KEY_OAUTH_PKCE_VERIFIER)
             .putBoolean(KEY_PAIRED, false)
             .apply()
     }
 
-    fun issueOAuthState(ttlMs: Long = 5 * 60 * 1000L): String {
+    data class OAuthStartParams(
+        val state: String,
+        val codeChallenge: String,
+    )
+
+    fun issueOAuthState(ttlMs: Long = 5 * 60 * 1000L): OAuthStartParams {
         loadBlockingIfNeeded()
-        val bytes = ByteArray(24)
-        SecureRandom().nextBytes(bytes)
-        val state = Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+        val rng = SecureRandom()
+        val stateBytes = ByteArray(24)
+        rng.nextBytes(stateBytes)
+        val state = Base64.encodeToString(stateBytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+        val verifierBytes = ByteArray(32)
+        rng.nextBytes(verifierBytes)
+        val codeVerifier = Base64.encodeToString(verifierBytes, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+        val codeChallenge = PkceUtils.s256Challenge(codeVerifier)
         prefs.edit()
             .putString(KEY_OAUTH_STATE, state)
             .putLong(KEY_OAUTH_STATE_EXPIRES, System.currentTimeMillis() + ttlMs)
+            .putString(KEY_OAUTH_PKCE_VERIFIER, codeVerifier)
             .apply()
-        return state
+        return OAuthStartParams(state = state, codeChallenge = codeChallenge)
     }
 
-    fun consumeOAuthState(received: String?): Boolean {
+    fun consumeOAuthState(received: String?): String? {
         loadBlockingIfNeeded()
         val expected = prefs.getString(KEY_OAUTH_STATE, null)
         val expiresAt = prefs.getLong(KEY_OAUTH_STATE_EXPIRES, 0L)
+        val verifier = prefs.getString(KEY_OAUTH_PKCE_VERIFIER, null)
         prefs.edit()
             .remove(KEY_OAUTH_STATE)
             .remove(KEY_OAUTH_STATE_EXPIRES)
+            .remove(KEY_OAUTH_PKCE_VERIFIER)
             .apply()
-        if (received.isNullOrBlank() || expected.isNullOrBlank()) return false
-        if (System.currentTimeMillis() > expiresAt) return false
-        return MessageDigest.isEqual(
+        if (received.isNullOrBlank() || expected.isNullOrBlank() || verifier.isNullOrBlank()) return null
+        if (System.currentTimeMillis() > expiresAt) return null
+        val matched = MessageDigest.isEqual(
             expected.toByteArray(Charsets.UTF_8),
             received.toByteArray(Charsets.UTF_8),
         )
+        return if (matched) verifier else null
     }
 
     companion object {
@@ -194,5 +209,6 @@ class SessionStore private constructor(private val appContext: Context) {
         private const val KEY_FCM_TOKEN = "fcm_token"
         private const val KEY_OAUTH_STATE = "oauth_local_state"
         private const val KEY_OAUTH_STATE_EXPIRES = "oauth_local_state_expires"
+        private const val KEY_OAUTH_PKCE_VERIFIER = "oauth_pkce_verifier"
     }
 }
