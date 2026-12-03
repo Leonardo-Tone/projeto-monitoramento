@@ -315,6 +315,8 @@ private fun VigiaRoot(viewModel: VigiaViewModel) {
                                     onRefresh = viewModel::refreshAll,
                                     onCheckApkUpdate = viewModel::checkForApkUpdate,
                                     onInstallApk = viewModel::downloadAndInstallApk,
+                                    onScheduleTestNotification = viewModel::scheduleTestNotification,
+                                    onCancelTestNotification = viewModel::cancelTestNotification,
                                     onNotifyMessage = viewModel::notifyMessage,
                                     onLogout = viewModel::logout,
                                 )

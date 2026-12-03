@@ -318,6 +318,18 @@ data class RuntimeStateResponse(
 
 @Immutable
 @Serializable
+data class TestNotificationResponse(
+    val ok: Boolean = false,
+    val scheduled: Boolean = false,
+    val mode: String = "local_fallback",
+    val level: String = "normal",
+    val delaySeconds: Int = 0,
+    val fireAt: String? = null,
+    val reason: String? = null,
+)
+
+@Immutable
+@Serializable
 data class UpdateManifest(
     val available: Boolean = false,
     val platform: String = "android",
@@ -389,5 +401,24 @@ object PkceUtils {
         val digest = java.security.MessageDigest.getInstance("SHA-256")
             .digest(verifier.toByteArray(Charsets.US_ASCII))
         return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(digest)
+    }
+}
+
+object NotificationTestUtils {
+    fun clampDelaySeconds(seconds: Int): Int = seconds.coerceIn(0, 30)
+
+    fun levelLabel(level: String): String = when (level.lowercase()) {
+        "normal" -> "Normal"
+        "persistent" -> "Persistente"
+        "strong" -> "Forte"
+        "extreme" -> "Extremo (chamada)"
+        else -> level
+    }
+
+    fun levelDescription(level: String): String = when (level.lowercase()) {
+        "normal" -> "Notificação simples — sai ao deslizar."
+        "persistent" -> "Notificação fixa — toque em Dispensar na barra para fechar."
+        "strong" -> "Alerta forte — vibração reforçada e destaque no topo."
+        else -> "Alarme extremo nível chamada (para automaticamente em 35s ou ao tocar em Silenciar)."
     }
 }

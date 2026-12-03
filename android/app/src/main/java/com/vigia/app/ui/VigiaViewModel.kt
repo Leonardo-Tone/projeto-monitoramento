@@ -11,6 +11,7 @@ import com.vigia.app.data.ApkUpdater
 import com.vigia.app.data.AvailabilityHistoryEntry
 import com.vigia.app.data.MonitoringSchedule
 import com.vigia.app.data.NotificationEventItem
+import com.vigia.app.data.NotificationTestUtils
 import com.vigia.app.data.PcDevice
 import com.vigia.app.data.ProductItem
 import com.vigia.app.data.PurchaseClaimItem
@@ -26,6 +27,8 @@ import com.vigia.app.data.UpdateManifest
 import com.vigia.app.data.UserProfile
 import com.vigia.app.data.VigiaApiClient
 import com.vigia.app.data.VigiaSettings
+import com.vigia.app.notifications.AlarmDispatcher
+import com.vigia.app.notifications.AlarmPayload
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -52,6 +55,14 @@ data class ApkDownloadProgress(
 }
 
 @Immutable
+data class PendingNotificationTest(
+    val level: String,
+    val label: String,
+    val remainingSeconds: Int,
+    val mode: String, // "fcm" | "local"
+)
+
+@Immutable
 data class VigiaUiState(
     val initializing: Boolean = true,
     val loading: Boolean = false,
@@ -72,6 +83,7 @@ data class VigiaUiState(
     val incomingShareUrl: String? = null,
     val availableUpdate: UpdateManifest? = null,
     val apkDownload: ApkDownloadProgress = ApkDownloadProgress(),
+    val pendingNotificationTest: PendingNotificationTest? = null,
     val statusMessage: String? = null,
     val errorMessage: String? = null,
 )
@@ -86,6 +98,7 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
     private var sseCall: Call? = null
     private var sseReconnectJob: Job? = null
     private var debouncedRefreshJob: Job? = null
+    private var testCountdownJob: Job? = null
     @Volatile
     private var appInForeground: Boolean = true
     private var sseConnectedOnce: Boolean = false
@@ -137,6 +150,89 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
     fun notifyMessage(msg: String, isError: Boolean = false) {
         if (isError) _uiState.update { it.copy(errorMessage = msg) }
         else _uiState.update { it.copy(statusMessage = msg) }
+    }
+
+    fun scheduleTestNotification(level: String, delaySeconds: Int) {
+        val clampedDelay = NotificationTestUtils.clampDelaySeconds(delaySeconds)
+        val label = NotificationTestUtils.levelLabel(level)
+        val appContext = getApplication<Application>()
+
+        fun dispatchLocalNow(): Boolean {
+            return AlarmDispatcher.dispatch(
+                appContext,
+                AlarmPayload(
+                    level = level,
+                    eventType = "TESTE",
+                    title = "Vigia · Teste ($label)",
+                    body = NotificationTestUtils.levelDescription(level),
+                    productName = "Produto de Exemplo",
+                ),
+            )
+        }
+
+        testCountdownJob?.cancel()
+        testCountdownJob = null
+
+        if (clampedDelay == 0) {
+            _uiState.update { it.copy(pendingNotificationTest = null) }
+            val dispatched = dispatchLocalNow()
+            if (dispatched) {
+                if (level != "extreme") notifyMessage("Notificação de teste ($label) enviada!", false)
+            } else {
+                notifyMessage("Permita as notificações do Android primeiro.", true)
+            }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(errorMessage = null) }
+            // Garante que o token FCM esteja registrado na VPS antes de agendar
+            sessionStore.fcmToken?.takeIf { it.isNotBlank() }?.let { token ->
+                runCatching { api.updateFcmToken(token) }
+            }
+            val serverRes = runCatching { api.scheduleTestNotification(level, clampedDelay) }.getOrNull()
+            val useServerFcm = serverRes?.ok == true && serverRes.scheduled && serverRes.mode == "fcm"
+
+            if (!useServerFcm && level == "extreme") {
+                val reason = serverRes?.reason ?: "Sem conexão com o servidor VPS para push FCM."
+                notifyMessage("Alarme Extremo fora do app requer FCM ativo ($reason). Use 'Agora' para testar localmente.", true)
+                return@launch
+            }
+
+            val mode = if (useServerFcm) "fcm" else "local"
+            testCountdownJob = viewModelScope.launch {
+                for (sec in clampedDelay downTo 1) {
+                    _uiState.update {
+                        it.copy(
+                            pendingNotificationTest = PendingNotificationTest(
+                                level = level,
+                                label = label,
+                                remainingSeconds = sec,
+                                mode = mode,
+                            ),
+                        )
+                    }
+                    delay(1_000L)
+                }
+                _uiState.update { it.copy(pendingNotificationTest = null) }
+                if (!useServerFcm) {
+                    val dispatched = dispatchLocalNow()
+                    if (!dispatched) {
+                        notifyMessage("Permita as notificações do Android primeiro.", true)
+                    }
+                }
+            }
+        }
+    }
+
+    fun cancelTestNotification() {
+        testCountdownJob?.cancel()
+        testCountdownJob = null
+        val wasFcm = _uiState.value.pendingNotificationTest?.mode == "fcm"
+        _uiState.update { it.copy(pendingNotificationTest = null, statusMessage = "Teste de notificação cancelado.") }
+        if (wasFcm) {
+            viewModelScope.launch { api.cancelScheduledTestNotification() }
+        }
     }
 
     fun setIncomingShareText(rawText: String?) {

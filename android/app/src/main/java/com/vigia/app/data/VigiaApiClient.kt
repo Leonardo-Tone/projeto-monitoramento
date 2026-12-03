@@ -164,6 +164,19 @@ class VigiaApiClient(
         return json.decodeFromString(raw)
     }
 
+    suspend fun scheduleTestNotification(level: String, delaySeconds: Int): TestNotificationResponse {
+        val payload = buildJsonObject {
+            put("level", level)
+            put("delaySeconds", NotificationTestUtils.clampDelaySeconds(delaySeconds))
+        }
+        val raw = executeJson("/api/notifications/test", method = "POST", bodyJson = payload.toString())
+        return json.decodeFromString(raw)
+    }
+
+    suspend fun cancelScheduledTestNotification() {
+        runCatching { executeJson("/api/notifications/test", method = "DELETE") }
+    }
+
     suspend fun downloadApk(
         filename: String,
         targetFile: File,

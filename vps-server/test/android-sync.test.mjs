@@ -862,3 +862,112 @@ test('Regression F-05/F-06/F-09/F-12: store product limits, interval settings sy
     await app.close();
   }
 });
+
+test('POST/DELETE /api/notifications/test schedules targeted FCM push, supports cancellation, and falls back when FCM disabled', async () => {
+  const sentPushes = [];
+  const fakeFcm = {
+    enabled: true,
+    async sendToTokens(tokens, payload) {
+      sentPushes.push({ tokens, payload });
+      return { sent: tokens.length, failed: 0, invalidTokens: [] };
+    },
+  };
+  const { app, baseUrl } = await startTestVps({
+    fcmClient: fakeFcm,
+    oauthExchange: async () => ({ googleSub: 'sub-ntest', email: 'admin@gmail.com', name: 'Admin', picture: '' }),
+  });
+  try {
+    const pcAuth = await loginAs(baseUrl, { callback: 'http://127.0.0.1:45124/api/auth/callback', deviceLabel: 'PC-1' });
+    const pcHeaders = { Authorization: `Bearer ${pcAuth.sessionToken}`, 'Content-Type': 'application/json' };
+
+    // Pareia 2 celulares na mesma conta para garantir envio apenas ao aparelho solicitante
+    const pairPhone = async (label, fcmToken) => {
+      const qr = await (await fetch(`${baseUrl}/api/devices/pairing-token`, {
+        method: 'POST',
+        headers: pcHeaders,
+        body: JSON.stringify({ pcId: 'pc-ntest' }),
+      })).json();
+      const mob = await loginAs(baseUrl, { callback: 'vigia://auth/callback?local_state=x', deviceLabel: label, deviceType: 'android' });
+      const mobHeaders = { Authorization: `Bearer ${mob.sessionToken}`, 'Content-Type': 'application/json' };
+      const pair = await fetch(`${baseUrl}/api/devices/pair`, {
+        method: 'POST',
+        headers: mobHeaders,
+        body: JSON.stringify({ token: qr.token, deviceName: label, fcmToken }),
+      });
+      assert.equal(pair.status, 200);
+      return mobHeaders;
+    };
+
+    const phone1Headers = await pairPhone('Phone-1', 'fcm-token-phone-1');
+    await pairPhone('Phone-2', 'fcm-token-phone-2');
+
+    // Valida nível e atraso inválidos
+    const badLevel = await fetch(`${baseUrl}/api/notifications/test`, {
+      method: 'POST',
+      headers: phone1Headers,
+      body: JSON.stringify({ level: 'invalid', delaySeconds: 5 }),
+    });
+    assert.equal(badLevel.status, 400);
+
+    const badDelay = await fetch(`${baseUrl}/api/notifications/test`, {
+      method: 'POST',
+      headers: phone1Headers,
+      body: JSON.stringify({ level: 'strong', delaySeconds: 60 }),
+    });
+    assert.equal(badDelay.status, 400);
+
+    // Agenda e cancela antes de disparar
+    const schedCancel = await fetch(`${baseUrl}/api/notifications/test`, {
+      method: 'POST',
+      headers: phone1Headers,
+      body: JSON.stringify({ level: 'extreme', delaySeconds: 5 }),
+    });
+    assert.equal(schedCancel.status, 200);
+    const schedCancelData = await schedCancel.json();
+    assert.equal(schedCancelData.scheduled, true);
+    assert.equal(schedCancelData.mode, 'fcm');
+
+    const delRes = await fetch(`${baseUrl}/api/notifications/test`, { method: 'DELETE', headers: phone1Headers });
+    assert.equal(delRes.status, 200);
+    assert.equal((await delRes.json()).cancelled, true);
+
+    // Agenda com 1 segundo e confirma entrega somente para fcm-token-phone-1
+    const schedOk = await fetch(`${baseUrl}/api/notifications/test`, {
+      method: 'POST',
+      headers: phone1Headers,
+      body: JSON.stringify({ level: 'strong', delaySeconds: 1 }),
+    });
+    assert.equal(schedOk.status, 200);
+
+    const deadline = Date.now() + 2500;
+    while (sentPushes.length === 0 && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 30));
+    }
+    assert.equal(sentPushes.length, 1);
+    assert.deepEqual(sentPushes[0].tokens, ['fcm-token-phone-1']);
+    assert.equal(sentPushes[0].payload.level, 'strong');
+    assert.equal(sentPushes[0].payload.eventType, 'TESTE');
+  } finally {
+    await app.close();
+  }
+
+  // Fallback local quando FCM não está configurado
+  const { app: appNoFcm, baseUrl: urlNoFcm } = await startTestVps({
+    fcmClient: { enabled: false, async sendToTokens() { return { skipped: true, sent: 0, failed: 0 }; } },
+    oauthExchange: async () => ({ googleSub: 'sub-nofcm', email: 'admin@gmail.com', name: 'Admin', picture: '' }),
+  });
+  try {
+    const pcAuth = await loginAs(urlNoFcm, { callback: 'http://127.0.0.1:45125/api/auth/callback', deviceLabel: 'PC-NoFcm' });
+    const res = await fetch(`${urlNoFcm}/api/notifications/test`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${pcAuth.sessionToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ level: 'normal', delaySeconds: 5 }),
+    });
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.equal(data.scheduled, false);
+    assert.equal(data.mode, 'local_fallback');
+  } finally {
+    await appNoFcm.close();
+  }
+});

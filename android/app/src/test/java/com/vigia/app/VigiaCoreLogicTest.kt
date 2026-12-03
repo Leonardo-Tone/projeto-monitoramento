@@ -1,5 +1,6 @@
 package com.vigia.app
 
+import com.vigia.app.data.NotificationTestUtils
 import com.vigia.app.data.PkceUtils
 import com.vigia.app.data.SemverUtils
 import com.vigia.app.data.StoreDetector
@@ -34,5 +35,15 @@ class VigiaCoreLogicTest {
         assertEquals("MLB7847389158", StoreDetector.extractProductCode("ml", "https://www.mercadolivre.com.br/produto/p/MLB2121809593?pdp_filters=item_id:MLB7847389158"))
         assertEquals("MLB7447214870", StoreDetector.extractProductCode("ml", "https://www.mercadolivre.com.br/produto/up/MLBU4784059111?pdp_filters=item_id%3AMLB7447214870"))
         assertNull(StoreDetector.extractProductCode("amazon", "https://www.amazon.com.br/"))
+    }
+
+    @Test
+    fun notificationTestUtilsClampsDelayAndFormatsLabels() {
+        assertEquals(0, NotificationTestUtils.clampDelaySeconds(-5))
+        assertEquals(5, NotificationTestUtils.clampDelaySeconds(5))
+        assertEquals(30, NotificationTestUtils.clampDelaySeconds(90))
+        assertEquals("Forte", NotificationTestUtils.levelLabel("strong"))
+        assertEquals("Extremo (chamada)", NotificationTestUtils.levelLabel("extreme"))
+        assertTrue(NotificationTestUtils.levelDescription("strong").contains("vibração"))
     }
 }

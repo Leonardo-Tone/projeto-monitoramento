@@ -1,6 +1,7 @@
 package com.vigia.app.ui
 
 import android.Manifest
+import android.app.Activity
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -35,6 +36,8 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -140,6 +143,8 @@ fun SettingsScreen(
     onRefresh: () -> Unit,
     onCheckApkUpdate: () -> Unit,
     onInstallApk: (UpdateManifest) -> Unit,
+    onScheduleTestNotification: (level: String, delaySeconds: Int) -> Unit,
+    onCancelTestNotification: () -> Unit,
     onNotifyMessage: (String, Boolean) -> Unit,
     onLogout: () -> Unit,
 ) {
@@ -159,33 +164,12 @@ fun SettingsScreen(
         mutableFloatStateOf(state.monitoring.intervalSeconds.coerceIn(15, 120).toFloat())
     }
     var pendingTestLevel by remember { mutableStateOf<String?>(null) }
+    var selectedTestDelaySec by remember { mutableIntStateOf(5) }
 
     val hasUnsavedChanges = draft != state.settings
 
     val triggerTestNotification = { level: String ->
-        val label = alarmLevels.firstOrNull { it.first == level }?.second ?: level
-        val dispatched = AlarmDispatcher.dispatch(
-            context,
-            AlarmPayload(
-                level = level,
-                eventType = "TESTE",
-                title = "Vigia · Teste ($label)",
-                body = when (level) {
-                    "normal" -> "Notificação simples — sai ao deslizar."
-                    "persistent" -> "Notificação fixa — toque em Dispensar na barra para fechar."
-                    "strong" -> "Alerta forte — vibração reforçada e destaque no topo."
-                    else -> "Alarme extremo nível chamada (para automaticamente em 35s ou ao tocar em Silenciar)."
-                },
-                productName = "Produto de Exemplo",
-            ),
-        )
-        if (dispatched) {
-            if (level != "extreme") {
-                onNotifyMessage("Notificação de teste ($label) enviada!", false)
-            }
-        } else {
-            onNotifyMessage("Permita as notificações do Android primeiro.", true)
-        }
+        onScheduleTestNotification(level, selectedTestDelaySec)
     }
 
     val notifPermissionLauncher = rememberLauncherForActivityResult(
@@ -627,10 +611,88 @@ fun SettingsScreen(
                             Text("Testar cada nível de notificação", fontWeight = FontWeight.SemiBold, color = colors.ink)
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                text = "Toque em qualquer nível abaixo para validar som, vibração e comportamento no seu celular.",
+                                text = "Com atraso (ex.: 5 s), você pode sair do app ou bloquear a tela para testar o alerta real enviado pelo servidor.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.muted,
                             )
+                            Spacer(Modifier.height(10.dp))
+
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            ) {
+                                val delayOptions = listOf(5 to "5 s", 10 to "10 s", 15 to "15 s", 0 to "Agora")
+                                delayOptions.forEach { (sec, label) ->
+                                    val selected = selectedTestDelaySec == sec
+                                    FilterChip(
+                                        selected = selected,
+                                        onClick = { selectedTestDelaySec = sec },
+                                        label = { Text(label) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = colors.ink,
+                                            selectedLabelColor = colors.paper,
+                                            containerColor = colors.paper,
+                                            labelColor = colors.secondary,
+                                        ),
+                                        border = FilterChipDefaults.filterChipBorder(true, selected, borderColor = colors.line),
+                                    )
+                                }
+                            }
+
+                            AnimatedVisibility(visible = state.pendingNotificationTest != null) {
+                                state.pendingNotificationTest?.let { pending ->
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(top = 10.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(colors.accentWash)
+                                            .border(1.dp, colors.accentFill.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                                            .padding(12.dp),
+                                    ) {
+                                        Text(
+                                            text = "Disparando ${pending.label} em ${pending.remainingSeconds} s…",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = colors.accent,
+                                        )
+                                        Spacer(Modifier.height(4.dp))
+                                        Text(
+                                            text = if (pending.mode == "fcm") {
+                                                "Saia do app ou bloqueie a tela agora para testar o alerta real via servidor (FCM)."
+                                            } else {
+                                                "Saia do app ou bloqueie a tela agora para testar em segundo plano."
+                                            },
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = colors.secondary,
+                                        )
+                                        Spacer(Modifier.height(10.dp))
+                                        Row(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            modifier = Modifier.fillMaxWidth(),
+                                        ) {
+                                            Button(
+                                                onClick = { (context as? Activity)?.moveTaskToBack(true) },
+                                                shape = RoundedCornerShape(8.dp),
+                                                colors = ButtonDefaults.buttonColors(
+                                                    containerColor = colors.accentFill,
+                                                    contentColor = Color.White,
+                                                ),
+                                                modifier = Modifier.weight(1f),
+                                            ) {
+                                                Text("Minimizar app", fontWeight = FontWeight.SemiBold)
+                                            }
+                                            OutlinedButton(
+                                                onClick = onCancelTestNotification,
+                                                shape = RoundedCornerShape(8.dp),
+                                                border = BorderStroke(1.dp, colors.line),
+                                            ) {
+                                                Text("Cancelar", color = colors.secondary)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             Spacer(Modifier.height(10.dp))
 
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {

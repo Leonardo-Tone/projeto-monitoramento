@@ -143,6 +143,8 @@ export function createVpsServer({
   // Hub SSE em memória: userId -> Set<{ res, pcId, deviceType, tokenHash, timer }>
   const MAX_SSE_PER_USER = 10;
   const sseClients = new Map();
+  // Timers de teste de notificação atrasada: tokenHash -> Timeout
+  const pendingTestTimers = new Map();
 
   const closeSseClient = (userId, client) => {
     clearInterval(client.timer);
@@ -1009,6 +1011,114 @@ export function createVpsServer({
           return sendJson(200, { ok: true, deduplicated: false, event: recorded.event, fcm: fcmResult });
         }
 
+        if (req.method === 'POST' && url.pathname === '/api/notifications/test') {
+          const body = await readJsonBody(req, 8192);
+          const validLevels = {
+            normal: { label: 'Normal', body: 'Notificação simples — sai ao deslizar.' },
+            persistent: { label: 'Persistente', body: 'Notificação fixa — toque em Dispensar na barra para fechar.' },
+            strong: { label: 'Forte', body: 'Alerta forte — vibração reforçada e destaque no topo.' },
+            extreme: { label: 'Extremo', body: 'Alarme extremo nível chamada (para automaticamente em 35s ou ao tocar em Silenciar).' },
+          };
+          const level = String(body.level ?? 'normal').trim().toLowerCase();
+          if (!Object.hasOwn(validLevels, level)) {
+            return sendJson(400, { error: 'Nível de notificação inválido (use normal, persistent, strong ou extreme).' });
+          }
+          const delaySeconds = body.delaySeconds === undefined ? 5 : Number(body.delaySeconds);
+          if (!Number.isInteger(delaySeconds) || delaySeconds < 0 || delaySeconds > 30) {
+            return sendJson(400, { error: 'O atraso deve ser um inteiro entre 0 e 30 segundos.' });
+          }
+
+          const existingTimer = pendingTestTimers.get(session.tokenHash);
+          if (existingTimer) {
+            clearTimeout(existingTimer);
+            pendingTestTimers.delete(session.tokenHash);
+          }
+
+          if (!resolvedFcmClient?.enabled) {
+            return sendJson(200, {
+              ok: true,
+              scheduled: false,
+              mode: 'local_fallback',
+              delaySeconds,
+              reason: 'FCM não está habilitado neste servidor VPS.',
+            });
+          }
+
+          const deviceFcmToken = session.pairedDevice?.fcmToken?.trim() || '';
+          const targetTokens = deviceFcmToken ? [deviceFcmToken] : db.listActiveFcmTokens(session.user.id);
+          if (targetTokens.length === 0) {
+            return sendJson(200, {
+              ok: true,
+              scheduled: false,
+              mode: 'local_fallback',
+              delaySeconds,
+              reason: 'Token FCM do aparelho ainda não registrado na VPS.',
+            });
+          }
+
+          const meta = validLevels[level];
+          const sendNow = async () => {
+            try {
+              const result = await resolvedFcmClient.sendToTokens(targetTokens, {
+                eventType: 'TESTE',
+                level,
+                productId: '',
+                productName: 'Produto de Exemplo',
+                productUrl: '',
+                title: `Vigia · Teste (${meta.label})`,
+                body: meta.body,
+                at: new Date().toISOString(),
+              });
+              for (const badToken of result.invalidTokens ?? []) {
+                db.clearFcmToken(badToken);
+              }
+              return result;
+            } catch (err) {
+              console.error('[vps] Falha ao enviar notificação de teste FCM:', err?.message ?? err);
+              return null;
+            }
+          };
+
+          if (delaySeconds === 0) {
+            const fcmResult = await sendNow();
+            return sendJson(200, {
+              ok: true,
+              scheduled: false,
+              mode: 'fcm',
+              level,
+              delaySeconds: 0,
+              sent: fcmResult?.sent ?? 0,
+            });
+          }
+
+          const fireAt = new Date(Date.now() + delaySeconds * 1000).toISOString();
+          const timer = setTimeout(() => {
+            pendingTestTimers.delete(session.tokenHash);
+            void sendNow();
+          }, delaySeconds * 1000);
+          timer.unref?.();
+          pendingTestTimers.set(session.tokenHash, timer);
+
+          return sendJson(200, {
+            ok: true,
+            scheduled: true,
+            mode: 'fcm',
+            level,
+            delaySeconds,
+            fireAt,
+          });
+        }
+
+        if (req.method === 'DELETE' && url.pathname === '/api/notifications/test') {
+          const existingTimer = pendingTestTimers.get(session.tokenHash);
+          if (existingTimer) {
+            clearTimeout(existingTimer);
+            pendingTestTimers.delete(session.tokenHash);
+            return sendJson(200, { ok: true, cancelled: true });
+          }
+          return sendJson(200, { ok: true, cancelled: false });
+        }
+
         if (req.method === 'GET' && url.pathname === '/api/notifications/history') {
           const limit = Number(url.searchParams.get('limit') ?? 50);
           return sendJson(200, {
@@ -1076,6 +1186,10 @@ export function createVpsServer({
     server,
     db,
     async close() {
+      for (const timer of pendingTestTimers.values()) {
+        clearTimeout(timer);
+      }
+      pendingTestTimers.clear();
       for (const bucket of sseClients.values()) {
         for (const client of bucket) {
           clearInterval(client.timer);
