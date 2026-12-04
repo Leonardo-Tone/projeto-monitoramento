@@ -1,9 +1,86 @@
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { EventEmitter } from 'node:events';
 import { closeOwnedBrowser } from './browser-cleanup.mjs';
 import { gotoAmazonPage, isAmazonShoppingWall } from './amazon-navigation.mjs';
+
+export const CHROME_CACHE_FLAGS=['--disk-cache-size=52428800','--media-cache-size=10485760'];
+const CACHE_CLEANUP_MARKER='.vigia-cache-cleaned';
+const CACHE_CLEANUP_TARGETS=[
+  ['Default','Cache'],
+  ['Default','Code Cache'],
+  ['Default','GPUCache'],
+  ['Default','Service Worker','CacheStorage'],
+  ['Default','Service Worker','ScriptCache'],
+  ['Default','History'],
+  ['Default','History-journal'],
+  ['Default','Visited Links'],
+  ['Default','Top Sites'],
+  ['Default','Top Sites-journal'],
+  ['GrShaderCache'],
+  ['GraphiteDawnCache'],
+  ['ShaderCache'],
+];
+
+async function pathSizeBytes(target) {
+  let info;
+  try { info=await stat(target); } catch { return 0; }
+  if(!info.isDirectory())return info.size;
+  let total=0;
+  let entries=[];
+  try { entries=await readdir(target,{withFileTypes:true}); } catch { return 0; }
+  for(const entry of entries){
+    total+=await pathSizeBytes(join(target,entry.name));
+  }
+  return total;
+}
+
+export async function cleanupProfileCache(userDataDir,{force=false,maxAgeMs=24*60*60*1000,maxBytes=150*1024*1024,now=Date.now()}={}) {
+  if(!userDataDir)return {cleaned:false,removed:0,freedBytes:0,reason:'invalid_dir'};
+  try { await stat(userDataDir); } catch { return {cleaned:false,removed:0,freedBytes:0,reason:'missing_dir'}; }
+  const markerPath=join(userDataDir,CACHE_CLEANUP_MARKER);
+  if(!force){
+    let lastCleaned=0;
+    try { lastCleaned=Number(await readFile(markerPath,'utf8'))||0; } catch {}
+    const ageExceeded=!lastCleaned||(now-lastCleaned)>=maxAgeMs;
+    if(!ageExceeded){
+      let totalBytes=0;
+      for(const parts of CACHE_CLEANUP_TARGETS){
+        totalBytes+=await pathSizeBytes(join(userDataDir,...parts));
+        if(totalBytes>=maxBytes)break;
+      }
+      if(totalBytes<maxBytes)return {cleaned:false,removed:0,freedBytes:0,reason:'threshold_not_met'};
+    }
+  }
+  let removed=0,freedBytes=0;
+  for(const parts of CACHE_CLEANUP_TARGETS){
+    const full=join(userDataDir,...parts);
+    const size=await pathSizeBytes(full);
+    if(size===0){
+      try { await stat(full); } catch { continue; }
+    }
+    try {
+      await rm(full,{recursive:true,force:true});
+      removed++;
+      freedBytes+=size;
+    } catch {}
+  }
+  await writeFile(markerPath,String(now),'utf8').catch(()=>{});
+  return {cleaned:true,removed,freedBytes,reason:force?'forced':'threshold'};
+}
+
+export async function cleanupAllProfileCaches({projectRoot,dataDirectory,force=false,maxAgeMs,maxBytes,now}={}) {
+  const dirs=new Set([
+    chromeProfile(projectRoot,dataDirectory,'ml','monitor').userDataDir,
+    chromeProfile(projectRoot,dataDirectory,'ml','purchase').userDataDir,
+  ]);
+  const results=[];
+  for(const dir of dirs){
+    results.push({userDataDir:dir,...await cleanupProfileCache(dir,{force,maxAgeMs,maxBytes,now})});
+  }
+  return results;
+}
 
 export const accountKeys=['amazon/monitor','amazon/purchase','ml/monitor','ml/purchase'];
 const TRANSIENT_SESSION_RE=/target closed|session closed|connection closed|browser disconnected|session with given id not found|target with given id not found|a sessão do chrome foi encerrada/i;
@@ -29,6 +106,7 @@ export async function launchDedicatedProfile({projectRoot,dataDirectory,store,pu
     :await import(pathToFileURL(join(projectRoot,'Mercado_Livre','integracao-native.mjs')).href);
   const executablePath=localizarChrome();if(!executablePath)throw new Error('Chrome não encontrado. Configure ML_CHROME_EXECUTABLE.');
   await mkdir(profile.userDataDir,{recursive:true});
+  await cleanupProfileCache(profile.userDataDir,{force:false}).catch(()=>{});
   if(headless===false){
     const runtimeMod=puppeteerLoader
       ?await puppeteerLoader()
@@ -40,11 +118,11 @@ export async function launchDedicatedProfile({projectRoot,dataDirectory,store,pu
       userDataDir:profile.userDataDir,
       defaultViewport:null,
       protocolTimeout:15000,
-      args:[`--profile-directory=${profile.profileDirectory}`,'--start-maximized'],
+      args:[`--profile-directory=${profile.profileDirectory}`,'--start-maximized',...CHROME_CACHE_FLAGS],
     });
     return {browser,profile};
   }
-  const {browser}=await iniciarIntegracao({executablePath,headless,userDataDir:profile.userDataDir,timeout:15000,args:[`--profile-directory=${profile.profileDirectory}`]});
+  const {browser}=await iniciarIntegracao({executablePath,headless,userDataDir:profile.userDataDir,timeout:15000,args:[`--profile-directory=${profile.profileDirectory}`,...CHROME_CACHE_FLAGS]});
   return {browser,profile};
 }
 

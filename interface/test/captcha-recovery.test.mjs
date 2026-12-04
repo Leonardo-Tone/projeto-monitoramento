@@ -347,7 +347,7 @@ test('launchDedicatedProfile launches headful Chrome directly via puppeteer with
     assert.equal(puppeteerCalls[0].defaultViewport, null);
     assert.equal(puppeteerCalls[0].protocolTimeout, 15000);
     assert.equal(puppeteerCalls[0].userDataDir, headful.profile.userDataDir);
-    assert.deepEqual(puppeteerCalls[0].args, ['--profile-directory=Default', '--start-maximized']);
+    assert.deepEqual(puppeteerCalls[0].args, ['--profile-directory=Default', '--start-maximized', '--disk-cache-size=52428800', '--media-cache-size=10485760']);
     assert.equal('nativeIdentity' in puppeteerCalls[0], false);
 
     const headless = await launchDedicatedProfile({

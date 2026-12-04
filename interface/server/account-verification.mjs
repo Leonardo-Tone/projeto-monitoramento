@@ -1,7 +1,7 @@
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { launchProfile } from './profiles.mjs';
+import { chromeProfile, cleanupProfileCache, launchProfile } from './profiles.mjs';
 import { inspectPurchasePage } from './purchase-dom.mjs';
 import { isMlBrowserWall, waitForMlBrowserWall } from './ml-verification.mjs';
 import { gotoAmazonPage } from './amazon-navigation.mjs';
@@ -37,6 +37,17 @@ function profileIsAuthenticated(store, url, html, load) {
   return url.pathname === '/gp/css/homepage.html' && /^Sua conta$/i.test(pageTitle($)) && $('.ya-card-cell').length > 0;
 }
 
+async function clearPageHttpCache(page) {
+  let client;
+  try {
+    if (typeof page?.target !== 'function') return;
+    client = await page.target().createCDPSession();
+    await client.send('Network.clearBrowserCache');
+  } catch {} finally {
+    if (client) await client.detach().catch(() => {});
+  }
+}
+
 export async function checkMonitorAccount({ store, purpose, browser, projectRoot, signal }) {
   signal.throwIfAborted();
   const page = await browser.newPage();
@@ -56,9 +67,13 @@ export async function checkMonitorAccount({ store, purpose, browser, projectRoot
         if (!url || /\/(?:auth|login|identification)(?:\/|$)/i.test(url.pathname)) return { kind: 'LOGIN' };
         return { kind: profileIsAuthenticated(store, url, await page.content(), load) ? 'READY' : 'LOADING' };
       }, { signal });
-      if (state.kind === 'READY') return;
+      if (state.kind === 'READY') {
+        await clearPageHttpCache(page);
+        return;
+      }
     } else if (response?.status() === 200 && profileIsAuthenticated(store, parseUrl(page.url()), await page.content(), load)) {
       signal.throwIfAborted();
+      await clearPageHttpCache(page);
       return;
     }
     throw new Error('Sessão não confirmada.');
@@ -84,6 +99,7 @@ export async function checkMonitoringAccounts({ store, browser, projectRoot, dat
     await checkMonitorAccount({ store, purpose: 'purchase', browser: purchaseBrowser, projectRoot, signal });
   } finally {
     await purchaseBrowser.close();
+    await cleanupProfileCache(chromeProfile(projectRoot, dataDirectory, store, 'purchase').userDataDir, { force: true }).catch(() => {});
   }
 }
 

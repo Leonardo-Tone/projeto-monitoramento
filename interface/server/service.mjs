@@ -2,7 +2,7 @@ import { startAmazon, startML } from './adapters.mjs';
 
 import { productInput, applyObservation, confirmML } from './model.mjs';
 
-import { accountKeys, chromeProfile, openAccountLogin } from './profiles.mjs';
+import { accountKeys, chromeProfile, cleanupAllProfileCaches, openAccountLogin } from './profiles.mjs';
 
 import { defaults, validateSettings, qualifyObservation } from './availability.mjs';
 
@@ -338,6 +338,7 @@ export class MonitoringService {
     this.purchases.resetCycles();this.runId=randomUUID();this.cycleSequence={amazon:0,ml:0};
     const intervalSeconds=this.getIntervalSeconds();
     const initialDelayMs=this.getInitialDelayMs(pcId);
+    const cacheReady=cleanupAllProfileCaches({projectRoot:this.projectRoot,dataDirectory:this.dataDirectory,force:true}).catch(()=>{});
 
     for(const store of ['amazon','ml']) {
 
@@ -349,7 +350,7 @@ export class MonitoringService {
 
       this.shops[store]={status:'starting',message:'Iniciando…'};
 
-      const promise=Promise.resolve().then(()=>this.adapters[store]({projectRoot:this.projectRoot,dataDirectory:this.dataDirectory,products:structuredClone(products),settings:structuredClone(this.settings),signal:controller.signal,
+      const promise=cacheReady.then(()=>this.adapters[store]({projectRoot:this.projectRoot,dataDirectory:this.dataDirectory,products:structuredClone(products),settings:structuredClone(this.settings),signal:controller.signal,
         intervalSeconds,
         getIntervalMs:()=>this.getIntervalSeconds()*1000,
         initialDelayMs,
