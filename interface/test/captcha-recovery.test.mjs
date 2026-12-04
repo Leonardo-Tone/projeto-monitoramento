@@ -9,7 +9,7 @@ import { MonitoringService } from '../server/service.mjs';
 import { startML } from '../server/adapters.mjs';
 import { createMonitorRecovery } from '../server/monitor-recovery.mjs';
 import { launchDedicatedProfile } from '../server/profiles.mjs';
-import { openProductCaptcha } from '../server/captcha-resolver.mjs';
+import { isCaptchaError, openProductCaptcha } from '../server/captcha-resolver.mjs';
 
 const projectRoot = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 const PRODUCT_URL = 'https://produto.mercadolivre.com.br/MLB-1234567890-produto-teste-_JM';
@@ -427,5 +427,103 @@ test('openProductCaptcha reuses the first open tab, navigates to product.url, re
   assert.equal(notifications.some(n => n.title === 'Vigia · CAPTCHA detectado'), true);
   assert.equal(notifications.some(n => n.title === 'Vigia · CAPTCHA resolvido'), true);
   assert.equal(closed, true);
+});
+
+test('isCaptchaError ignores generic session confirmation errors and matches real CAPTCHA errors', () => {
+  assert.equal(
+    isCaptchaError(new Error('Amazon: não foi possível confirmar a sessão do perfil Monitoramento. Abra esse perfil nas Configurações e confira o login ou a verificação de acesso.')),
+    false
+  );
+  assert.equal(
+    isCaptchaError(Object.assign(new Error('Verificação de acesso necessária'), { code: 'SESSION_REQUIRED' })),
+    false
+  );
+  assert.equal(isCaptchaError(new Error('CAPTCHA no Mercado Livre.')), true);
+  assert.equal(isCaptchaError(Object.assign(new Error('Verificação de acesso no ML.'), { code: 'CAPTCHA' })), true);
+  assert.equal(isCaptchaError(new Error('Verificação de acesso no ML.')), true);
+  assert.equal(isCaptchaError(Object.assign(new Error('Bloqueio'), { code: 'CAPTCHA' })), true);
+});
+
+test('openProductCaptcha does not notify when the opened page has no CAPTCHA or fails navigation', async () => {
+  const notifications = [];
+  let revealed = false;
+
+  // Case 1: página abre limpa sem CAPTCHA
+  const cleanTab = {
+    isClosed: () => false,
+    url: () => PRODUCT_URL,
+    goto: async () => {},
+    content: async () => '<html><title>Produto ML</title></html>',
+  };
+  const cleanResult = await openProductCaptcha({
+    projectRoot: '.',
+    dataDirectory: '.',
+    product: { store: 'ml', code: 'MLB1234567890', name: 'Produto Teste', url: PRODUCT_URL },
+    signal: new AbortController().signal,
+    releaser: async () => {},
+    launcher: async () => ({ browser: { pages: async () => [cleanTab], close: async () => {} } }),
+    bringToFront: async () => { revealed = true; },
+    notify: async notice => { notifications.push(notice); },
+    pollIntervalMs: 10,
+    maxWaitMs: 1000,
+    cookieFlushMs: 10,
+  });
+  assert.equal(cleanResult.resolved, true);
+  assert.equal(cleanResult.hadChallenge, false);
+  assert.equal(cleanResult.reason, 'no_challenge');
+  assert.equal(revealed, false);
+  assert.equal(notifications.length, 0);
+
+  // Case 2: erro de rede na navegação
+  const failedTab = {
+    isClosed: () => false,
+    url: () => 'chrome-error://chromewebdata/',
+    goto: async () => { throw new Error('net::ERR_FAILED'); },
+    content: async () => '<html><body>ERR_FAILED</body></html>',
+  };
+  const failedResult = await openProductCaptcha({
+    projectRoot: '.',
+    dataDirectory: '.',
+    product: { store: 'ml', code: 'MLB1234567890', name: 'Produto Teste', url: PRODUCT_URL },
+    signal: new AbortController().signal,
+    releaser: async () => {},
+    launcher: async () => ({ browser: { pages: async () => [failedTab], close: async () => {} } }),
+    bringToFront: async () => { revealed = true; },
+    notify: async notice => { notifications.push(notice); },
+    pollIntervalMs: 10,
+    maxWaitMs: 1000,
+    cookieFlushMs: 10,
+  });
+  assert.equal(failedResult.resolved, false);
+  assert.equal(failedResult.hadChallenge, false);
+  assert.equal(failedResult.reason, 'navigation_error');
+  assert.equal(revealed, false);
+  assert.equal(notifications.length, 0);
+});
+
+test('MonitoringService.handleCaptcha enforces per-store cooldown when CAPTCHA was not resolved or absent', async () => {
+  const dataDirectory = await mkdtemp(join(tmpdir(), 'vigia-captcha-cooldown-'));
+  let openerCalls = 0;
+  try {
+    const service = new MonitoringService({
+      registry: makeRegistry(),
+      save: async () => {},
+      projectRoot,
+      dataDirectory,
+      captchaCooldownMs: 60_000,
+      captchaOpener: async () => {
+        openerCalls++;
+        return { resolved: false, hadChallenge: false, reason: 'navigation_error' };
+      },
+      notifier: async () => ({ ok: true }),
+    });
+    const product = service.registry.products[0];
+    await service.handleCaptcha(product);
+    await service.handleCaptcha(product);
+    await service.handleCaptcha(product);
+    assert.equal(openerCalls, 1, 'deve aplicar cooldown na loja após tentativa sem resolução');
+  } finally {
+    await rm(dataDirectory, { recursive: true, force: true });
+  }
 });
 

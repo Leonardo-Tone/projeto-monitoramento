@@ -244,7 +244,7 @@ export async function mlResponse(product,response,parseMetadata=()=>({})) {
   if(response.http!==200||response.erro||response.timeout||!response.html)throw new Error(response.timeout?'Timeout no Mercado Livre.':`Falha ML: HTTP ${response.http??'sem resposta'}${response.erro?' · '+response.erro:''}`);
   const expectedOrigin=product.type==='produto'?'https://produto.mercadolivre.com.br':'https://www.mercadolivre.com.br';
   if(new URL(response.urlFinal).origin!==expectedOrigin)throw new Error('Origem da resposta ML divergente. Use o link final do anúncio ou catálogo.');
-  if(/<title[^>]*>[^<]*(?:captcha|verifica|challenge)/i.test(response.html))throw new Error('Verificação de acesso no ML.');
+  if(/<title[^>]*>[^<]*(?:captcha|verifica|challenge)/i.test(response.html))throw Object.assign(new Error('Verificação de acesso no ML.'),{code:'CAPTCHA'});
   const state=extrairEstado(response.html);
   const availability=classificar({id:product.code,catalogo:product.catalog,vendedorEsperado:product.expectedSellerId},state);
   const identityOk=!['identity_mismatch','unknown_identity'].includes(availability);

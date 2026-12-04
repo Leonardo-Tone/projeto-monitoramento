@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fileURLToPath } from 'node:url';
 import { checkMonitorAccount, checkoutOrderReferences, matchPurchaseHistory } from '../server/account-verification.mjs';
+import { monitorFailure } from '../server/monitor-recovery.mjs';
 
 const projectRoot = fileURLToPath(new URL('../..', import.meta.url));
 
@@ -31,8 +32,45 @@ test('session preflight accepts the signed-in account pages and rejects login re
       }) },
     });
     await check(authenticated);
-    await assert.rejects(check(login), /perfil Monitoramento/);
+    await assert.rejects(check(login), err => {
+      assert.match(err.message, /perfil Monitoramento/);
+      assert.equal(err.code, 'SESSION_REQUIRED');
+      return true;
+    });
     assert.equal(closed, 2);
+  }
+});
+
+test('session preflight preserves transient network/timeout errors instead of wrapping them as session errors', async () => {
+  for (const rawError of [
+    new Error('net::ERR_FAILED at https://www.amazon.com.br/gp/css/homepage.html'),
+    new Error('Navigation timeout of 15000 ms exceeded'),
+    Object.assign(new Error('Target closed'), { code: 'BROWSER_DISCONNECTED' }),
+  ]) {
+    let closed = 0;
+    await assert.rejects(
+      checkMonitorAccount({
+        store: 'ml',
+        purpose: 'monitor',
+        projectRoot,
+        signal: new AbortController().signal,
+        browser: {
+          newPage: async () => ({
+            goto: async () => { throw rawError; },
+            url: () => 'about:blank',
+            content: async () => '',
+            close: async () => { closed++; },
+          }),
+        },
+      }),
+      err => {
+        assert.equal(err, rawError);
+        assert.equal(monitorFailure(err).retryable, true);
+        assert.notEqual(err.code, 'SESSION_REQUIRED');
+        return true;
+      }
+    );
+    assert.equal(closed, 1);
   }
 });
 

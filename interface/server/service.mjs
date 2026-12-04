@@ -23,10 +23,11 @@ const active=status=>['starting','running','reconnecting','stopping'].includes(s
 
 export class MonitoringService {
 
-  constructor({registry,save,projectRoot,dataDirectory,adapters={amazon:startAmazon,ml:startML},loginOpener=openAccountLogin,captchaOpener=openProductCaptcha,notifier=notifySystem,purchaseRunner,onProductsDisarmed=null,onObservation=null,onAlertEvent=null,claimPurchase=null,completePurchaseClaim=null}) {
+  constructor({registry,save,projectRoot,dataDirectory,adapters={amazon:startAmazon,ml:startML},loginOpener=openAccountLogin,captchaOpener=openProductCaptcha,captchaCooldownMs=60_000,notifier=notifySystem,purchaseRunner,onProductsDisarmed=null,onObservation=null,onAlertEvent=null,claimPurchase=null,completePurchaseClaim=null}) {
 
-    Object.assign(this,{registry,save,projectRoot,dataDirectory,adapters,loginOpener,captchaOpener,notifier,onProductsDisarmed,onObservation,onAlertEvent});
+    Object.assign(this,{registry,save,projectRoot,dataDirectory,adapters,loginOpener,captchaOpener,captchaCooldownMs,notifier,onProductsDisarmed,onObservation,onAlertEvent});
     this.activeCaptcha=null;
+    this.captchaCooldownByStore=new Map();
     this.monitoringSchedule=null;
 
     // Callbacks que os adaptadores registram para re-verificação instantânea.
@@ -218,6 +219,9 @@ export class MonitoringService {
   async handleCaptcha(product) {
     if (this.activeCaptcha) return this.activeCaptcha.promise;
     if (!product) return;
+    const storeKey = product.store || 'default';
+    const cooldownUntil = this.captchaCooldownByStore.get(storeKey) ?? 0;
+    if (cooldownUntil > Date.now()) return;
     const abort = new AbortController();
     const state = {
       productId: product.id,
@@ -230,16 +234,26 @@ export class MonitoringService {
     this.activeCaptcha = state;
     const promise = (async () => {
       let resumeGate;
+      let outcome = null;
+      let failed = false;
       try {
         resumeGate = await this.monitorGate.pause(abort.signal);
-        await this.captchaOpener({
+        outcome = await this.captchaOpener({
           projectRoot: this.projectRoot,
           dataDirectory: this.dataDirectory,
           product,
           signal: abort.signal,
           notify: notice => this.notify(notice)
         });
+      } catch (err) {
+        failed = true;
+        throw err;
       } finally {
+        if (!abort.signal.aborted && this.captchaCooldownMs > 0) {
+          const solvedRealChallenge = !failed && (outcome == null || (outcome.resolved === true && outcome.hadChallenge !== false));
+          if (solvedRealChallenge) this.captchaCooldownByStore.delete(storeKey);
+          else this.captchaCooldownByStore.set(storeKey, Date.now() + this.captchaCooldownMs);
+        }
         if (this.activeCaptcha === state) this.activeCaptcha = null;
         resumeGate?.();
       }

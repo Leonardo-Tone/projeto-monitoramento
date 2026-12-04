@@ -5,6 +5,7 @@ import { launchProfile } from './profiles.mjs';
 import { inspectPurchasePage } from './purchase-dom.mjs';
 import { isMlBrowserWall, waitForMlBrowserWall } from './ml-verification.mjs';
 import { gotoAmazonPage } from './amazon-navigation.mjs';
+import { monitorFailure } from './monitor-recovery.mjs';
 
 const pages = {
   ml: {
@@ -61,9 +62,13 @@ export async function checkMonitorAccount({ store, purpose, browser, projectRoot
       return;
     }
     throw new Error('Sessão não confirmada.');
-  } catch {
+  } catch (caught) {
     signal.throwIfAborted();
-    throw new Error(`${marketplace}: não foi possível confirmar a sessão do perfil ${profile}. Abra esse perfil nas Configurações e confira o login ou a verificação de acesso.`);
+    if (monitorFailure(caught).retryable) throw caught;
+    throw Object.assign(
+      new Error(`${marketplace}: não foi possível confirmar a sessão do perfil ${profile}. Abra esse perfil nas Configurações e confira o login ou a verificação de acesso.`, { cause: caught }),
+      { code: 'SESSION_REQUIRED' }
+    );
   } finally {
     await page.close().catch(() => {});
   }
