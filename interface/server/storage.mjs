@@ -40,8 +40,8 @@ async function readRegistry(path) {
   }
 }
 
-async function writeRegistry(directory, filename, serialized) {
-  const temporary = join(directory, `registry.tmp-${randomUUID()}`);
+export async function writeAtomicJson(directory, filename, serialized) {
+  const temporary = join(directory, `${filename}.tmp-${randomUUID()}`);
   try {
     const handle = await open(temporary, 'wx');
     try {
@@ -67,7 +67,7 @@ export async function loadRegistry(directory, { onRecovery = () => {} } = {}) {
     await rename(path, join(directory, `registry.json.corrupted-${Date.now()}-${randomUUID()}`));
   }
   if (backup.registry) {
-    await writeRegistry(directory, 'registry.json', backup.serialized);
+    await writeAtomicJson(directory, 'registry.json', backup.serialized);
     onRecovery();
     return backup.registry;
   }
@@ -85,8 +85,8 @@ export function registryWriter(directory) {
       const previous = current.registry ? current : await readRegistry(join(directory, 'registry.bak.json'));
       const backup = !resetBackup && previous.registry?.ownerUserId === next.ownerUserId
         ? previous.serialized ?? serialized : serialized;
-      await writeRegistry(directory, 'registry.bak.json', backup);
-      await writeRegistry(directory, 'registry.json', serialized);
+      await writeAtomicJson(directory, 'registry.bak.json', backup);
+      await writeAtomicJson(directory, 'registry.json', serialized);
     };
     const pending = queue.then(work);
     queue = pending.catch(() => {});

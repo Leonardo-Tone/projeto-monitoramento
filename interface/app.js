@@ -66,7 +66,13 @@ function isImageTemporarilyFailed(url){
 let eventsPrimed=false;
 const dateTime=new Intl.DateTimeFormat('pt-BR',{timeZone:'America/Sao_Paulo',dateStyle:'short',timeStyle:'medium'});
 function formatTime(value){return value&&!Number.isNaN(Date.parse(value))?dateTime.format(new Date(value)):'Ainda não consultado';}
-function toast(message){clearTimeout(toastTimer);$('toast').textContent=message;$('toast').hidden=false;toastTimer=setTimeout(()=>{$('toast').hidden=true;},6000);}
+function toast(message,target=$('toast')){
+  target.textContent=message;
+  target.hidden=false;
+  if(target!==$('toast'))return;
+  clearTimeout(toastTimer);
+  toastTimer=setTimeout(()=>{target.hidden=true;},6000);
+}
 async function api(path,method='GET',body){
   const response=await fetch('/api/'+path,{method,headers:method==='GET'?{}:{'Content-Type':'application/json','X-Vigia-Token':token},body:method==='GET'?undefined:JSON.stringify(body??{}),cache:'no-store'});
   const result=await response.json();
@@ -88,6 +94,7 @@ function applyState(next){
     if($('sidebar-app-version'))$('sidebar-app-version').textContent=`Vigia · v${next.appVersion}`;
   }
   eventsPrimed=true;
+  renderDesktopPrefs();
   render();updateMonitor();updateAccounts();renderPurchases();updateAuth();
 }
 async function action(path,method='POST',body){
@@ -317,7 +324,43 @@ const reputationMedalLabels={silver:'MercadoLíder',gold:'MercadoLíder Gold',pl
 function reputationLabel(p){
   return [reputationLevelLabels[p.reputationLevel],reputationMedalLabels[p.powerSellerStatus]].filter(Boolean).join(' · ')||'Não informada';
 }
+const desktopPrefInputs = {
+  launchAtLogin: $('pref-launch-at-login'),
+  startMinimized: $('pref-start-minimized'),
+  autoStartMonitoring: $('pref-auto-start-monitoring'),
+};
+let savingDesktopPrefs=false;
+let desktopPrefsRevision=0;
+function renderDesktopPrefs(){
+  $('desktop-startup-card').hidden=!state?.desktopMode;
+  if(savingDesktopPrefs)return;
+  for(const [key,input] of Object.entries(desktopPrefInputs)){
+    input.checked=state?.desktopPrefs?.[key]===true;
+    input.disabled=false;
+  }
+}
+for(const [key,input] of Object.entries(desktopPrefInputs)){
+  input.addEventListener('change',async()=>{
+    savingDesktopPrefs=true;
+    desktopPrefsRevision++;
+    for(const checkbox of Object.values(desktopPrefInputs))checkbox.disabled=true;
+    const feedback=$('desktop-prefs-feedback');
+    feedback.hidden=true;
+    try{
+      const result=await api('desktop-prefs','PATCH',{[key]:input.checked});
+      state.desktopPrefs=result.desktopPrefs;
+      toast('Preferência de inicialização salva.',feedback);
+    }catch(error){
+      toast(error.message,feedback);
+    }finally{
+      savingDesktopPrefs=false;
+      renderDesktopPrefs();
+    }
+  });
+}
 function loadSettingsForm(){
+  $('desktop-prefs-feedback').hidden=true;
+  renderDesktopPrefs();
   const rules=state?.settings;$('amazon-only').checked=rules?.amazon.onlyAmazon??false;
   const amazonPurchase=rules?.amazon.purchase??{};
   $('amazon-purchase-enabled').checked=amazonPurchase.enabled??false;
@@ -608,10 +651,14 @@ $('purchase-orders').addEventListener('click',async e=>{
 });
 
 async function refresh(){
-  if(busy)return;
+  if(busy||savingDesktopPrefs)return;
   // Avoid replacing an input while the user types a target price.
   if(document.activeElement?.matches('.target-input,.quantity-input,.pix-code'))return;
-  try{applyState(await api('state'));}
+  try{
+    const revision=desktopPrefsRevision;
+    const next=await api('state');
+    if(revision===desktopPrefsRevision)applyState(next);
+  }
   catch{connected=false;updateStats();updateMonitor();syncAdminControls();}
 }
 hydrateIcons();setTabs();render();updateMonitor();

@@ -23,6 +23,7 @@ let vigiaApp = null;
 let localOrigin = null;
 let quitting = false;
 let shutdownCompleted = false;
+let showOnStartup = false;
 
 function getResourcesRoot() {
   return app.isPackaged ? process.resourcesPath : resolve(__dirname, '..');
@@ -33,10 +34,22 @@ function getIconPath(ext = 'ico') {
 }
 
 function showMainWindow() {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    showOnStartup = true;
+    return;
+  }
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.focus();
+}
+
+function applyLoginItemSettings(prefs) {
+  if (!app.isPackaged || process.platform !== 'win32') return;
+  app.setLoginItemSettings({
+    openAtLogin: prefs.launchAtLogin,
+    path: process.execPath,
+    args: ['--autostart'],
+  });
 }
 
 function isAllowedExternalUrl(rawUrl) {
@@ -130,7 +143,7 @@ function createTray() {
   tray.on('click', () => showMainWindow());
 }
 
-function createWindow(url) {
+function createWindow(url, { startMinimized }) {
   mainWindow = new BrowserWindow({
     width: 1280,
     height: 820,
@@ -182,7 +195,8 @@ function createWindow(url) {
   });
 
   mainWindow.once('ready-to-show', () => {
-    showMainWindow();
+    if (!startMinimized || showOnStartup) showMainWindow();
+    showOnStartup = false;
   });
 
   mainWindow.on('close', event => {
@@ -294,8 +308,14 @@ if (gotSingleInstanceLock) {
         tokenCodec: createTokenCodec(),
         notifier: createDesktopNotifier(),
         onAuthComplete: () => showMainWindow(),
+        onDesktopPrefsChange: applyLoginItemSettings,
         onRestart: handleUpdateRestart,
       });
+      try {
+        applyLoginItemSettings(vigiaApp.desktopPrefs);
+      } catch (error) {
+        console.error('[vigia] Falha ao configurar a inicialização com o Windows:', error);
+      }
 
       const listenOnPort = preferredPort => new Promise((resolveListen, rejectListen) => {
         const onError = err => {
@@ -318,7 +338,8 @@ if (gotSingleInstanceLock) {
       const { port } = vigiaApp.server.address();
       localOrigin = `http://127.0.0.1:${port}`;
       createTray();
-      createWindow(`${localOrigin}/`);
+      createWindow(`${localOrigin}/`, { startMinimized: vigiaApp.desktopPrefs.startMinimized });
+      vigiaApp.maybeAutoStartMonitoring();
     } catch (error) {
       dialog.showErrorBox(
         'Vigia · Erro ao iniciar',

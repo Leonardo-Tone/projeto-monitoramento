@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { loadRegistry, registryWriter, lockService } from './server/storage.mjs';
+import { loadDesktopPrefs, saveDesktopPrefs } from './server/desktop-prefs.mjs';
 import { productInput } from './server/model.mjs';
 import { safeProductImage } from './server/metadata.mjs';
 import { validateSettings, defaults } from './server/availability.mjs';
@@ -97,7 +98,7 @@ export function applyRemoteUserData(service, remoteData) {
   return true;
 }
 
-export async function createApplication({dataDirectory=defaultData,adapters,referenceProducts,root=projectRoot,loginOpener,notifier,purchaseRunner,vpsUrl=process.env.VIGIA_VPS_URL??'',authFetch,authNow,offlineGraceMs,heartbeatIntervalMs=60_000,updateTargetDirectory=directory,currentVersion,onRestart,tokenCodec=null,onAuthComplete=null,desktopMode=process.env.VIGIA_DESKTOP==='1',browserTestRunner=null,enableRealtimeSse=true,deltaDebounceMs=1500}={}) {
+export async function createApplication({dataDirectory=defaultData,adapters,referenceProducts,root=projectRoot,loginOpener,notifier,purchaseRunner,vpsUrl=process.env.VIGIA_VPS_URL??'',authFetch,authNow,offlineGraceMs,heartbeatIntervalMs=60_000,updateTargetDirectory=directory,currentVersion,onRestart,tokenCodec=null,onAuthComplete=null,desktopMode=process.env.VIGIA_DESKTOP==='1',onDesktopPrefsChange=null,browserTestRunner=null,enableRealtimeSse=true,deltaDebounceMs=1500}={}) {
   const unlock=await lockService(dataDirectory);
   let heartbeatTimer=null;
   let sseClient=null;
@@ -106,6 +107,7 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
   try {
     let registryRecovered=false;
     const registry=await loadRegistry(dataDirectory,{onRecovery:()=>{registryRecovered=true;}});
+    let desktopPrefs=await loadDesktopPrefs(dataDirectory);
     const save=registryWriter(dataDirectory);
     const pcId=await loadOrCreatePcId(dataDirectory);
     if(registryRecovered&&vpsUrl){
@@ -281,16 +283,31 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
       } catch {}
     };
     let lastAppliedScheduleKey=null;
+    let startedAutomatically=false;
+    const maybeAutoStartMonitoring=()=>{
+      if(!desktopMode||!desktopPrefs.autoStartMonitoring||service.state().running||
+        (authClient.enabled&&!authClient.authenticated)||!service.registry.products.length)return false;
+      try {
+        service.start({pcId});
+        startedAutomatically=true;
+        return true;
+      } catch(error) {
+        console.error('[vigia] Falha ao iniciar monitoramento automaticamente:',error?.message??error);
+        return false;
+      }
+    };
     const scheduleKey=s=>s&&typeof s==='object'?`${Boolean(s.running)}:${s.epochMs??0}:${s.updatedAt??''}`:null;
     const applyMonitoringScheduleEvent=async(schedule)=>{
       if(!schedule||typeof schedule!=='object')return;
       service.setMonitoringSchedule(schedule);
       const key=scheduleKey(schedule);
       if(key&&key===lastAppliedScheduleKey)return;
+      // The first VPS snapshot can arrive after this PC has already started locally.
+      const keepLocalStart=lastAppliedScheduleKey===null&&startedAutomatically;
       lastAppliedScheduleKey=key;
       if(schedule.running===true&&!service.state().running&&!service.purchases.state().busy&&service.registry.products.length>0){
         try { service.start({pcId}); } catch(err) { console.error('[vigia] Falha ao iniciar monitoramento remoto:',err?.message??err); }
-      } else if(schedule.running===false&&service.state().running){
+      } else if(schedule.running===false&&service.state().running&&!keepLocalStart){
         await service.stop().catch(()=>{});
       }
     };
@@ -401,6 +418,7 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
     if(service.purchases.recoveredChanges)await save(registry);
     const token=randomBytes(32).toString('hex');
     let mutationQueue=Promise.resolve();
+    let desktopPrefsQueue=Promise.resolve();
     const pendingLocalStates=new Map();
     const issueLocalState=()=>{
       const now=Date.now();
@@ -432,7 +450,7 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
     };
     const staticFiles=new Map([['/','index.html'],['/index.html','index.html'],['/styles.css','styles.css'],['/app.js','app.js'],['/cards.js','cards.js'],['/product-store.js','product-store.js']]);
     const sanitizedState=()=>{
-      const base=service.state();
+      const base={...service.state(),desktopMode,desktopPrefs};
       if(authClient.enabled&&!authClient.authenticated){
         return {...base,products:[],events:[],purchases:{busy:false,orders:[]}};
       }
@@ -568,6 +586,22 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
           return json(200,{...sanitizedState(),auth:authClient.state(origin),update:updater.state(),apiVersion});
         }
         if(authClient.enabled&&!authClient.authenticated)return json(401,{error:'Faça login com sua conta Google para continuar.'});
+        if(req.method==='PATCH'&&url.pathname==='/api/desktop-prefs'){
+          if(!desktopMode)return json(404,{error:'Preferências disponíveis apenas no Vigia Desktop.'});
+          const result=desktopPrefsQueue.then(async()=>{
+            const next=await saveDesktopPrefs(dataDirectory,input);
+            try {
+              await onDesktopPrefsChange?.(next);
+            } catch(error) {
+              await saveDesktopPrefs(dataDirectory,desktopPrefs);
+              throw error;
+            }
+            desktopPrefs=next;
+            return {ok:true,desktopPrefs};
+          });
+          desktopPrefsQueue=result.catch(()=>{});
+          return json(200,await result);
+        }
         if(req.method==='POST'&&url.pathname==='/api/auth/sync'){
           if(registry.needsRemoteRecovery){
             if(!isServiceBusy())await recoverRemoteRegistry();
@@ -708,7 +742,9 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
       } catch(error) {if(!res.headersSent)json(error.status??500,{error:error.status?error.message:'Não foi possível concluir a solicitação: '+error.message});else res.end();}
     });
     server.requestTimeout=30000;
-    return {server,service,authClient,updater,browserTests,pcId,deltaBatcher,historyTracker,sseClient,async close(){if(heartbeatTimer){clearInterval(heartbeatTimer);heartbeatTimer=null;}sseClient?.stop();deltaBatcher?.reset();historyTracker?.reset();await browserTests.close();await service.close();await mutationQueue;server.closeAllConnections();if(server.listening)await new Promise(resolve=>server.close(resolve));await unlock();}};
+    return {server,service,authClient,updater,browserTests,pcId,deltaBatcher,historyTracker,sseClient,
+      get desktopPrefs(){return desktopPrefs;},maybeAutoStartMonitoring,
+      async close(){if(heartbeatTimer){clearInterval(heartbeatTimer);heartbeatTimer=null;}sseClient?.stop();deltaBatcher?.reset();historyTracker?.reset();await browserTests.close();await service.close();await mutationQueue;await desktopPrefsQueue;server.closeAllConnections();if(server.listening)await new Promise(resolve=>server.close(resolve));await unlock();}};
   } catch(error){if(heartbeatTimer){clearInterval(heartbeatTimer);heartbeatTimer=null;}sseClient?.stop();deltaBatcher?.reset();historyTracker?.reset();await unlock();throw error;}
 }
 

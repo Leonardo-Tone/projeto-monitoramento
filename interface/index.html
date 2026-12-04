@@ -331,6 +331,14 @@
       </section>
       <section id="settings-general" role="tabpanel" aria-labelledby="settings-tab-general" hidden>
         <div class="settings-section">
+          <div id="desktop-startup-card" class="availability-rule" hidden>
+            <h3>Inicialização neste computador</h3>
+            <label class="rule-checkbox"><input id="pref-launch-at-login" type="checkbox">Iniciar o Vigia junto com o Windows</label>
+            <label class="rule-checkbox"><input id="pref-start-minimized" type="checkbox">Iniciar minimizado na bandeja (ícones ocultos)</label>
+            <label class="rule-checkbox"><input id="pref-auto-start-monitoring" type="checkbox">Iniciar monitoramento automaticamente ao abrir</label>
+            <p>Configuração salva apenas neste computador (não sincronizada com o celular).</p>
+            <p id="desktop-prefs-feedback" role="status" hidden></p>
+          </div>
           <div class="availability-rule devices-interval-box">
             <h3>Intervalo de monitoramento e Multi-PC</h3>
             <p>Defina o intervalo entre consultas (15 s a 2 min). Com mais de um computador ligado na mesma conta, o Vigia defasa os ciclos automaticamente para ampliar a amostragem.</p>
