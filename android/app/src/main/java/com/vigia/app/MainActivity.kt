@@ -22,17 +22,25 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
@@ -42,6 +50,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -51,20 +60,26 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.vigia.app.data.UpdateManifest
 import com.vigia.app.notifications.AlarmDispatcher
 import com.vigia.app.notifications.ExtremeAlarmService
+import com.vigia.app.ui.ApkDownloadProgress
 import com.vigia.app.ui.HistoryHubScreen
 import com.vigia.app.ui.LoginScreen
 import com.vigia.app.ui.ProductsScreen
 import com.vigia.app.ui.QrPairingScreen
 import com.vigia.app.ui.SettingsScreen
 import com.vigia.app.ui.VigiaViewModel
+import com.vigia.app.ui.theme.VigiaCard
 import com.vigia.app.ui.theme.VigiaTheme
 import com.vigia.app.ui.theme.VigiaThemeColors
+import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
     private val viewModel: VigiaViewModel by viewModels()
@@ -193,6 +208,34 @@ private fun VigiaRoot(viewModel: VigiaViewModel) {
             }
         }
 
+        // Banner persistente de atualização recomendada (soft update)
+        val softUpdate = state.availableUpdate.takeIf { !state.forceUpdateRequired && rootScreen == RootScreen.MAIN }
+        AnimatedVisibility(
+            visible = softUpdate != null,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut(),
+        ) {
+            softUpdate?.let { manifest ->
+                SoftUpdateBanner(
+                    manifest = manifest,
+                    apkDownload = state.apkDownload,
+                    applyStatusBarPadding = !alarmRunning,
+                    onUpdateClick = { viewModel.downloadAndInstallApk(manifest) },
+                )
+            }
+        }
+
+        if (state.forceUpdateRequired && state.availableUpdate != null) {
+            ForceUpdateScreen(
+                manifest = state.availableUpdate!!,
+                apkDownload = state.apkDownload,
+                errorMessage = state.errorMessage,
+                onUpdateClick = { viewModel.downloadAndInstallApk(state.availableUpdate!!) },
+                modifier = Modifier.weight(1f),
+            )
+            return@Column
+        }
+
         AnimatedContent(
             targetState = rootScreen,
             transitionSpec = {
@@ -293,7 +336,7 @@ private fun VigiaRoot(viewModel: VigiaViewModel) {
                                 0 -> ProductsScreen(
                                     state = state,
                                     onToggleMonitoring = viewModel::toggleMonitoring,
-                                    onRefresh = viewModel::refreshAll,
+                                    onRefresh = { viewModel.refreshAll(manual = true) },
                                     onOpenGlobalHistory = {
                                         historySubTab = 0
                                         selectedTab = 1
@@ -306,14 +349,14 @@ private fun VigiaRoot(viewModel: VigiaViewModel) {
                                     state = state,
                                     selectedSubTab = historySubTab,
                                     onSelectSubTab = { historySubTab = it },
-                                    onRefresh = viewModel::refreshAll,
+                                    onRefresh = { viewModel.refreshAll(manual = true) },
                                 )
                                 else -> SettingsScreen(
                                     state = state,
                                     onUpdateInterval = viewModel::updateMonitoringInterval,
                                     onSaveSettings = viewModel::saveSettings,
-                                    onRefresh = viewModel::refreshAll,
-                                    onCheckApkUpdate = viewModel::checkForApkUpdate,
+                                    onRefresh = { viewModel.refreshAll(manual = true) },
+                                    onCheckApkUpdate = { viewModel.checkForApkUpdate(silent = false) },
                                     onInstallApk = viewModel::downloadAndInstallApk,
                                     onScheduleTestNotification = viewModel::scheduleTestNotification,
                                     onCancelTestNotification = viewModel::cancelTestNotification,
@@ -322,6 +365,196 @@ private fun VigiaRoot(viewModel: VigiaViewModel) {
                                 )
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SoftUpdateBanner(
+    manifest: UpdateManifest,
+    apkDownload: ApkDownloadProgress,
+    applyStatusBarPadding: Boolean,
+    onUpdateClick: () -> Unit,
+) {
+    val colors = VigiaThemeColors.current
+    val versionLabel = manifest.version?.let { "v$it" } ?: "nova versão"
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colors.accentWash)
+            .let { if (applyStatusBarPadding) it.statusBarsPadding() else it }
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f),
+            ) {
+                Icon(
+                    imageVector = Icons.Default.SystemUpdate,
+                    contentDescription = null,
+                    tint = colors.accent,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = if (apkDownload.active) {
+                        apkDownload.phase.ifBlank { "Baixando $versionLabel…" }
+                    } else {
+                        "App desatualizado · $versionLabel disponível"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.ink,
+                )
+            }
+            if (!apkDownload.active) {
+                TextButton(onClick = onUpdateClick) {
+                    Text("Atualizar", fontWeight = FontWeight.Bold, color = colors.accent)
+                }
+            } else {
+                apkDownload.fraction?.let { f ->
+                    Text(
+                        text = "${(f * 100f).roundToInt()}%",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = colors.accent,
+                    )
+                }
+            }
+        }
+        if (apkDownload.active) {
+            Spacer(Modifier.height(4.dp))
+            val fraction = apkDownload.fraction
+            if (fraction != null) {
+                LinearProgressIndicator(
+                    progress = { fraction },
+                    modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(4.dp)),
+                    color = colors.accentFill,
+                    trackColor = colors.line,
+                )
+            } else {
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(4.dp)),
+                    color = colors.accentFill,
+                    trackColor = colors.line,
+                )
+            }
+        }
+    }
+    HorizontalDivider(thickness = 1.dp, color = colors.line)
+}
+
+@Composable
+private fun ForceUpdateScreen(
+    manifest: UpdateManifest,
+    apkDownload: ApkDownloadProgress,
+    errorMessage: String?,
+    onUpdateClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = VigiaThemeColors.current
+    val versionLabel = manifest.version?.let { "v$it" } ?: "mais recente"
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(colors.surface)
+            .statusBarsPadding()
+            .padding(24.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        VigiaCard(modifier = Modifier.fillMaxWidth()) {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Icon(
+                    imageVector = Icons.Default.SystemUpdate,
+                    contentDescription = null,
+                    tint = colors.warning,
+                    modifier = Modifier.size(44.dp),
+                )
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    text = "Atualização obrigatória",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = colors.ink,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = "Sua versão (v${BuildConfig.VERSION_NAME}) não é mais compatível. Atualize para a $versionLabel para continuar usando o Vigia.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.secondary,
+                    textAlign = TextAlign.Center,
+                )
+                if (!manifest.notes.isNullOrBlank()) {
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = manifest.notes,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.muted,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+                if (!errorMessage.isNullOrBlank()) {
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        text = errorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.error,
+                        textAlign = TextAlign.Center,
+                    )
+                }
+                Spacer(Modifier.height(18.dp))
+                if (apkDownload.active) {
+                    val fraction = apkDownload.fraction
+                    Text(
+                        text = buildString {
+                            append(apkDownload.phase.ifBlank { "Baixando $versionLabel…" })
+                            if (fraction != null) append(" · ${(fraction * 100f).roundToInt()}%")
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.ink,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    if (fraction != null) {
+                        LinearProgressIndicator(
+                            progress = { fraction },
+                            modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(4.dp)),
+                            color = colors.accentFill,
+                            trackColor = colors.line,
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(4.dp)),
+                            color = colors.accentFill,
+                            trackColor = colors.line,
+                        )
+                    }
+                } else {
+                    Button(
+                        onClick = onUpdateClick,
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.accentFill,
+                            contentColor = Color.White,
+                        ),
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                    ) {
+                        Text(
+                            text = "Atualizar para $versionLabel",
+                            fontWeight = FontWeight.Bold,
+                        )
                     }
                 }
             }

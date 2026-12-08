@@ -222,7 +222,7 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
     syncToVps=async({disarmedIds=null}={})=>{
       if(!authClient.authenticated||registry.needsRemoteRecovery)return null;
       const pushOnce=async()=>{
-        const products=service.registry.products.map(pickSyncProduct);
+        const products=service.displayProducts().map(pickSyncProduct);
         const pushed=await authClient.pushUserData({products,settings:service.settings,baseVersion:lastAppliedRemoteVersion});
         if(pushed?.updatedAt)lastAppliedRemoteUpdatedAt=pushed.updatedAt;
         if(pushed?.version!=null)lastAppliedRemoteVersion=pushed.version;

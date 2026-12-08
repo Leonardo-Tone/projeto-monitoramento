@@ -57,14 +57,12 @@ export async function startAmazon({projectRoot,dataDirectory,products,signal,onR
   const core=join(projectRoot,'Amazon','amazon-monitor-core','src');
   const [{Monitor},{FileStore},{consultarAod,AodError},{validarConfig}]=await Promise.all([
     moduleAt(core,'monitor.mjs'),moduleAt(core,'store.mjs'),moduleAt(core,'client.mjs'),moduleAt(core,'config.mjs')]);
-  const config=validarConfig({schemaVersion:1,intervalSeconds:safeIntervalSec,maxConcurrency:3,timeoutMs:12000,maxConsecutiveFailures:3,confirmationCycles:2,
+  const config=validarConfig({schemaVersion:1,intervalSeconds:safeIntervalSec,maxConcurrency:3,timeoutMs:12000,maxConsecutiveFailures:3,confirmationCycles:1,
     products:products.map(p=>({asin:p.code,name:p.name||p.title||p.code,enabled:true,categories:settings?.amazon.onlyAmazon?['AMAZON_DIRETA']:['AMAZON_DIRETA','TERCEIRO_ENVIO_AMAZON','TERCEIRO_ENVIO_PROPRIO'],target:{maxPriceCents:p.target==null?null:Math.round(p.target*100),priceBasis:'NORMAL',includeShipping:false}}))});
   const store=new FileStore(join(dataDirectory,'amazon'));
   let transport, amazonPage, fetchImpl;
   const metadataByAsin=new Map();
-  // Fila de produtos Amazon que precisam de re-verificação instantânea.
-  const recheckQueue=[];
-  registerRecheck(product=>{recheckQueue.push(product);});
+  void registerRecheck;
   // Interruptible waits preserve the core scheduler while making Stop responsive.
   const sleep=ms=>new Promise(resolve=>{if(signal.aborted)return resolve();const finish=()=>{clearTimeout(timer);signal.removeEventListener('abort',finish);resolve();};const timer=setTimeout(finish,ms);signal.addEventListener('abort',finish,{once:true});});
   const resolveAmazonIntervalSec=()=>{
@@ -171,40 +169,6 @@ export async function startAmazon({projectRoot,dataDirectory,products,signal,onR
       await onCaptcha(pendingCaptchaProduct);
       return result;
     }
-    // Re-verificação instantânea: re-consulta produtos Amazon que foram detectados como disponíveis.
-    while(recheckQueue.length&&!signal.aborted){
-      const toRecheck=[...recheckQueue];recheckQueue.length=0;
-      for(const product of toRecheck){
-        if(signal.aborted)break;
-        try{
-          const asin=product.code;
-          let dados;
-          if(transport){
-            const [entry]=await withMonitoringRead(()=>transport.run(async browser=>{
-              await ensureAmazonPage(browser);
-              try{return [{ok:true,value:await baseConsultar(asin,{timeoutMs:config.timeoutMs})}];}
-              catch(erro){return [{ok:false,erro}];}
-            }));
-            if(!entry?.ok)throw entry?.erro??new Error('Falha na re-verificação Amazon.');
-            dados=entry.value;
-          }else{
-            dados=await withMonitoringRead(()=>baseConsultar(asin,{timeoutMs:config.timeoutMs}));
-          }
-          const configProduct=config.products.find(p=>p.asin===asin);
-          if(!configProduct)continue;
-          const {construirSnapshot:buildSnap}=await moduleAt(core,'domain.mjs');
-          const snapshot=buildSnap(dados,configProduct);
-          const observation={...amazonObservation(snapshot),...(metadataByAsin.get(asin)??{})};
-          onResult(product.id,observation);
-        }catch(error){
-          onResult(product.id,{at:new Date().toISOString(),error:error.message});
-          if(isCaptchaError(error)&&onCaptcha&&!signal.aborted){
-            await onCaptcha(product);
-            break;
-          }
-        }
-      }
-    }
     if(pendingCycle&&!signal.aborted)onCycle(pendingCycle);
     return result;
   };
@@ -292,9 +256,7 @@ export async function startML({projectRoot,dataDirectory,products,signal,onResul
   const runningMessage=()=>`Monitoramento ativo · atualizações a cada ${Math.round(resolveIntervalMs()/1000)} s`;
   const clearPages=()=>{productPage=null;catalogPage=null;};
   const transport=customTransport??monitoringRecovery({store:'ml',projectRoot,dataDirectory,signal,settings,products,onStatus,onDiagnostic,runningMessage,clearPages});
-  // Fila de produtos que precisam de re-verificação instantânea.
-  const recheckQueue=[];
-  registerRecheck(product=>{recheckQueue.push(structuredClone(product));});
+  void registerRecheck;
   async function ensureMLPages(browser){
     const traditional=products.filter(p=>p.type==='produto');
     const catalogs=products.filter(p=>p.type==='catalogo');
@@ -327,21 +289,6 @@ export async function startML({projectRoot,dataDirectory,products,signal,onResul
     };
     return collectMLProducts({traditional,catalogs,productPage,catalogPage,signal,consult:async(product,page,kind)=>
       consult(product,page,kind==='produto'?consultProduct:consultCatalog)});
-  }
-  async function recheckProduct(browser,product){
-    await ensureMLPages(browser);
-    const page=product.type==='produto'?productPage:catalogPage;
-    const fn=product.type==='produto'?consultProduct:consultCatalog;
-    if(!page)return null;
-    const network=networkByPage.get(page);
-    network.clear(product.url);
-    try {
-      const response=await fn(page,{url:product.url},{browser,signal});
-      signal.throwIfAborted();
-      return await mlResponse(product,response,parseMetadata);
-    }catch(erro){
-      return {error:network.attach(erro,product.url).message};
-    }
   }
   try {
     onStatus('starting','Preparando monitoramento do Mercado Livre…');
@@ -392,44 +339,6 @@ export async function startML({projectRoot,dataDirectory,products,signal,onResul
       if(captchaItem&&onCaptcha){
         clearPages();
         await onCaptcha(captchaItem.product);
-        if(signal.aborted)break;
-        next=Date.now();
-        continue;
-      }
-      // Re-verificação instantânea: re-consulta produtos que acabaram de ser detectados como disponíveis.
-      let recheckCaptchaTarget=null;
-      while(recheckQueue.length&&!signal.aborted){
-        const toRecheck=[...recheckQueue];recheckQueue.length=0;
-        let recheckResults;
-        try {
-          recheckResults=await withMonitoringRead(()=>transport.run(async browser=>{
-            const out=[];
-            for(const product of toRecheck){
-              if(signal.aborted)break;
-              const result=await recheckProduct(browser,product);
-              if(result)out.push({ok:!result.error,product,result,erro:result.error?new Error(result.error):null});
-            }
-            return out;
-          }));
-        }catch(erro){
-          if(signal.aborted)break;
-          if(isCaptchaError(erro)&&onCaptcha){
-            recheckCaptchaTarget=toRecheck[0]??products.find(p=>p.type==='produto')??products[0];
-            break;
-          }
-          throw erro;
-        }
-        if(signal.aborted)break;
-        for(const {product,result} of recheckResults)onResult(product.id,result);
-        const recheckCaptchaItem=recheckResults.find(item=>!item.ok&&isCaptchaError(item.erro));
-        if(recheckCaptchaItem&&onCaptcha){
-          recheckCaptchaTarget=recheckCaptchaItem.product;
-          break;
-        }
-      }
-      if(recheckCaptchaTarget&&onCaptcha&&!signal.aborted){
-        clearPages();
-        await onCaptcha(recheckCaptchaTarget);
         if(signal.aborted)break;
         next=Date.now();
         continue;

@@ -4,7 +4,10 @@ import com.vigia.app.data.NotificationTestUtils
 import com.vigia.app.data.PkceUtils
 import com.vigia.app.data.SemverUtils
 import com.vigia.app.data.StoreDetector
+import com.vigia.app.data.UpdateManifest
+import com.vigia.app.data.UpdatePolicyUtils
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -45,5 +48,36 @@ class VigiaCoreLogicTest {
         assertEquals("Forte", NotificationTestUtils.levelLabel("strong"))
         assertEquals("Extremo (chamada)", NotificationTestUtils.levelLabel("extreme"))
         assertTrue(NotificationTestUtils.levelDescription("strong").contains("vibração"))
+    }
+
+    @Test
+    fun updatePolicyDistinguishesUpToDateSoftAndForceUpdate() {
+        val manifest = UpdateManifest(
+            available = true,
+            version = "0.2.5",
+            minSupportedVersion = "0.2.4",
+        )
+        // Atualizado
+        val upToDate = UpdatePolicyUtils.evaluate("0.2.5", manifest)
+        assertFalse(upToDate.hasUpdate)
+        assertFalse(upToDate.forceRequired)
+
+        // Soft update: >= minSupportedVersion, mas < latest
+        val soft = UpdatePolicyUtils.evaluate("0.2.4", manifest)
+        assertTrue(soft.hasUpdate)
+        assertFalse(soft.forceRequired)
+
+        // Force update: < minSupportedVersion
+        val forced = UpdatePolicyUtils.evaluate("0.2.3", manifest)
+        assertTrue(forced.hasUpdate)
+        assertTrue(forced.forceRequired)
+
+        // Segurança: sem versão mais nova disponível, nunca bloqueia
+        val noUpgrade = UpdatePolicyUtils.evaluate(
+            "0.2.5",
+            UpdateManifest(available = true, version = "0.2.5", minSupportedVersion = "0.3.0"),
+        )
+        assertFalse(noUpgrade.hasUpdate)
+        assertFalse(noUpgrade.forceRequired)
     }
 }

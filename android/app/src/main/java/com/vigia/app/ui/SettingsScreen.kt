@@ -291,6 +291,9 @@ fun SettingsScreen(
                         ComputersSection(
                             pcs = state.pcs,
                             onRefresh = onRefresh,
+                            isOffline = state.isOffline,
+                            offlineReason = state.offlineReason,
+                            refreshing = state.refreshing,
                         )
 
                         // Atualização do App (com barra de progresso real) e Conta

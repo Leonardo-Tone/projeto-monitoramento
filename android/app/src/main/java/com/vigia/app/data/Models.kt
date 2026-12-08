@@ -334,10 +334,33 @@ data class UpdateManifest(
     val available: Boolean = false,
     val platform: String = "android",
     val version: String? = null,
+    val minSupportedVersion: String? = null,
     val filename: String? = null,
     val sha256: String? = null,
     val notes: String? = null,
 )
+
+data class UpdateEvaluation(
+    val hasUpdate: Boolean,
+    val forceRequired: Boolean,
+)
+
+object UpdatePolicyUtils {
+    fun evaluate(currentVersion: String, manifest: UpdateManifest): UpdateEvaluation {
+        val latest = manifest.version?.trim().orEmpty()
+        val hasUpdate = manifest.available &&
+            latest.isNotEmpty() &&
+            SemverUtils.compareSemver(latest, currentVersion) > 0
+        val minSupported = manifest.minSupportedVersion?.trim().orEmpty()
+        val belowMin = minSupported.isNotEmpty() &&
+            SemverUtils.compareSemver(currentVersion, minSupported) < 0
+        // Só força bloqueio se houver uma versão mais nova instalável no manifesto
+        return UpdateEvaluation(
+            hasUpdate = hasUpdate,
+            forceRequired = hasUpdate && belowMin,
+        )
+    }
+}
 
 @Serializable
 data class ApiErrorResponse(

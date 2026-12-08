@@ -1,14 +1,46 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { candidates, resolveMlPayment } from './purchase-rules.mjs';
 import { runPurchase } from './purchase-runner.mjs';
-import { amazonCandidates, runAmazonPurchase } from './amazon-purchase.mjs';
+import { amazonCandidates } from './amazon-purchase.mjs';
+import { runAmazonHybridPurchase } from './amazon-fast-purchase.mjs';
+import { isTransientBrowserSessionError } from './profiles.mjs';
+import { isCaptchaError } from './captcha-resolver.mjs';
 import { verifyPurchaseHistory } from './account-verification.mjs';
+
+export const AMAZON_ATTACK_MAX_ATTEMPTS = 10;
+export const AMAZON_ATTACK_BACKOFF_MS = [1000, 2000, 4000, 8000, 15000, 25000, 35000, 45000, 45000];
+export const AMAZON_503_BACKOFF_MS = 45000;
+
+export function isTransientAmazonPreFinalizationError(error) {
+  if (!error) return false;
+  if (['SESSION_REQUIRED', 'CAPTCHA'].includes(error.code) || isCaptchaError(error)) return false;
+  if (error.transient === true) return true;
+  if (['OUT_OF_STOCK', 'NO_DELIVERY_OPTION', 'HTTP_503', 'NETWORK_TIMEOUT', 'CHROME_TIMEOUT'].includes(error.code)) return true;
+  if (isTransientBrowserSessionError(error)) return true;
+  const msg = String(error.message ?? '');
+  return /HTTP 503|não está disponível para entrega no endereço selecionado|sem estoque|demorou demais|timed? ?out/i.test(msg);
+}
+
+export function computeAmazonRetryDelayMs(attempt, error, {
+  backoffMs = AMAZON_ATTACK_BACKOFF_MS,
+  http503Ms = AMAZON_503_BACKOFF_MS,
+  jitter = 0.15,
+  random = Math.random,
+} = {}) {
+  const is503 = error?.code === 'HTTP_503' || error?.status === 503 || /HTTP 503/i.test(String(error?.message ?? ''));
+  if (is503) return Math.min(45_000, Math.max(0, Number(http503Ms) || AMAZON_503_BACKOFF_MS));
+  const idx = Math.max(0, Math.min(backoffMs.length - 1, (Number(attempt) || 1) - 1));
+  const base = Math.max(0, Number(backoffMs[idx]) || 1000);
+  const factor = 1 + ((random() * 2) - 1) * jitter;
+  return Math.min(45_000, Math.max(0, Math.round(base * factor)));
+}
 
 const ordersPage=store=>store==='amazon'?'Meus Pedidos da Amazon':'Minhas compras';
 
 export class PurchaseManager {
-  constructor({registry,save,projectRoot,dataDirectory,getSettings,getProducts,getExpectedStores,isPurchaseProfileOpen,notify,onProductsDisarmed=null,claimPurchase=null,completePurchaseClaim=null,runner=runPurchase,amazonRunner=runAmazonPurchase,verifyHistory=verifyPurchaseHistory,pauseMonitoring=async()=>()=>{}}) {
-    Object.assign(this,{registry,save,projectRoot,dataDirectory,getSettings,getProducts,getExpectedStores,isPurchaseProfileOpen,notify,onProductsDisarmed,claimPurchase,completePurchaseClaim,runner,amazonRunner,verifyHistory,pauseMonitoring});
+  constructor({registry,save,projectRoot,dataDirectory,getSettings,getProducts,getExpectedStores,isPurchaseProfileOpen,notify,onProductsDisarmed=null,claimPurchase=null,completePurchaseClaim=null,runner=runPurchase,amazonRunner=runAmazonHybridPurchase,amazonWarmSession=null,onCaptcha=null,amazonAttackMaxAttempts=AMAZON_ATTACK_MAX_ATTEMPTS,amazonAttackBackoffMs=AMAZON_ATTACK_BACKOFF_MS,amazon503BackoffMs=AMAZON_503_BACKOFF_MS,sleep=null,verifyHistory=verifyPurchaseHistory,pauseMonitoring=async()=>()=>{}}) {
+    Object.assign(this,{registry,save,projectRoot,dataDirectory,getSettings,getProducts,getExpectedStores,isPurchaseProfileOpen,notify,onProductsDisarmed,claimPurchase,completePurchaseClaim,runner,amazonRunner,amazonWarmSession,onCaptcha,amazonAttackMaxAttempts,amazonAttackBackoffMs,amazon503BackoffMs,sleep,verifyHistory,pauseMonitoring});
     registry.purchaseOrders??=[];
     this.recoveredChanges=false;
     // Never repeat a request whose result could have reached the marketplace.
@@ -47,6 +79,16 @@ export class PurchaseManager {
     }
     if(mlReady)for(const key of stores)this.consumed.set(key,this.cycles.get(key).sequence);
     if(!items.length)return;
+    return this.startPurchase(platform,items,settings);
+  }
+  async triggerAmazonProduct(product){
+    const settings=structuredClone(this.getSettings());
+    if(this.failure||this.paused||this.task||!product||product.store!=='amazon'||!settings.amazon?.purchase?.enabled)return;
+    const items=amazonCandidates([product],this.registry.purchaseOrders,new Set([product.id]),settings.amazon).slice(0,1);
+    if(!items.length)return;
+    return this.startPurchase('amazon',items,settings);
+  }
+  async startPurchase(platform,items,settings){
     if(this.isPurchaseProfileOpen()){await this.notify({id:randomUUID(),title:'Vigia · perfil de compra em uso',message:'Encerre a preparação do perfil Compra para permitir a compra automática.'});return;}
     const activeClaims=[];
     if(typeof this.claimPurchase==='function'){
@@ -71,6 +113,10 @@ export class PurchaseManager {
     const order={id:randomUUID(),store:platform,status:'QUEUED',createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),items,message:'Pedido aguardando preparação no perfil Compra.',payment:conditional?null:method,paid:false};
     this.registry.purchaseOrders.push(order);
     this.controller=new AbortController();
+    const waitRetry=async(ms,signal)=>{
+      if(typeof this.sleep==='function')return this.sleep(ms,signal);
+      return delay(ms,undefined,{signal});
+    };
     const work=async()=>{
       let resumeMonitoring;
       const stage=async(status,message,details={})=>{
@@ -87,12 +133,52 @@ export class PurchaseManager {
       };
       try {
         await this.save(this.registry);
-        await stage('PAUSING_MONITORS','Pausando as consultas da Amazon e do Mercado Livre antes da compra.');
-        resumeMonitoring=await this.pauseMonitoring(this.controller.signal);
+        if(platform==='ml'){
+          await stage('PAUSING_MONITORS','Pausando as consultas da Amazon e do Mercado Livre antes da compra.');
+          resumeMonitoring=await this.pauseMonitoring(this.controller.signal);
+        }
         const paymentLabel=conditional?'Pix com desconto ou cartão de crédito':method==='credit_card'?'cartão de crédito':'Pix';
         await this.notify({id:`purchase-start-${order.id}`,title:'Vigia · compra iniciada',message:`Preparando ${order.items.length} produto(s) para pagamento por ${paymentLabel}.`}).catch(()=>{});
-        const runner=platform==='amazon'?this.amazonRunner:this.runner;
-        const result=await runner({order:structuredClone(order),settings,projectRoot:this.projectRoot,dataDirectory:this.dataDirectory,signal:this.controller.signal,stage,notify:notice=>this.notify(notice)});
+        let result;
+        if(platform==='amazon'){
+          const maxAttempts=Math.max(1,Number(this.amazonAttackMaxAttempts)||AMAZON_ATTACK_MAX_ATTEMPTS);
+          for(let attempt=1;attempt<=maxAttempts;attempt++){
+            this.controller.signal.throwIfAborted();
+            try{
+              result=await this.amazonRunner({
+                order:structuredClone(order),settings,projectRoot:this.projectRoot,dataDirectory:this.dataDirectory,
+                signal:this.controller.signal,stage,warmSession:this.amazonWarmSession,notify:notice=>this.notify(notice),
+              });
+              break;
+            }catch(attemptError){
+              if(order.finalizationStarted||this.controller.signal.aborted||!isTransientAmazonPreFinalizationError(attemptError)){
+                throw attemptError;
+              }
+              if(attempt<maxAttempts){
+                const waitMs=computeAmazonRetryDelayMs(attempt,attemptError,{backoffMs:this.amazonAttackBackoffMs,http503Ms:this.amazon503BackoffMs});
+                const waitSec=Math.max(1,Math.round(waitMs/1000));
+                await stage('REVALIDATING',`Tentativa ${attempt}/${maxAttempts} sem sucesso (${String(attemptError.message).slice(0,120)}). Nova tentativa em ${waitSec} s…`);
+                await waitRetry(waitMs,this.controller.signal);
+                continue;
+              }
+              order.human=null;
+              order.status='CANCELLED';
+              order.failure={step:String(attemptError.purchaseStep??order.message).slice(0,250),name:String(attemptError.name??'Error'),detail:String(attemptError.message).slice(0,500),at:new Date().toISOString()};
+              order.message=`Janela de ataque encerrada após ${maxAttempts} tentativas sem estoque disponível. Compra automática permanece ativa.`;
+              order.updatedAt=new Date().toISOString();
+              await this.save(this.registry);
+              if(typeof this.completePurchaseClaim==='function'&&activeClaims.length){
+                for(const c of activeClaims){
+                  await Promise.resolve(this.completePurchaseClaim(c.claimId,{status:'failed',details:{store:platform,error:order.message},title:'Vigia · janela de restock encerrada',message:order.message})).catch(()=>{});
+                }
+              }
+              this.amazonWarmSession?.scheduleSurgicalCartCleanup?.(order.items[0]?.itemId);
+              return;
+            }
+          }
+        }else{
+          result=await this.runner({order:structuredClone(order),settings,projectRoot:this.projectRoot,dataDirectory:this.dataDirectory,signal:this.controller.signal,stage,notify:notice=>this.notify(notice)});
+        }
         const card=order.payment==='credit_card';
         if(!['pix','credit_card'].includes(order.payment)||result.payment!==order.payment||result.paid!==card||!card&&typeof result.code!=='string')throw new Error('O resultado da compra não confirmou a forma de pagamento escolhida.');
         const {orderReferences,...purchase}=result;
@@ -133,6 +219,10 @@ export class PurchaseManager {
         order.message=(/timed out|timeout/i.test(detail)?'Tempo limite de comunicação com o Chrome. Etapa: '+step:detail).slice(0,350)+(uncertain?' Verifique '+ordersPage(order.store)+'. Não haverá nova tentativa automática.':'');order.updatedAt=new Date().toISOString();
         await this.save(this.registry);
         await this.notify({id:randomUUID(),title:uncertain?'Vigia · confira o pedido':'Vigia · compra interrompida',message:order.message}).catch(()=>{});
+        if(!uncertain&&platform==='amazon'&&isCaptchaError(error)&&typeof this.onCaptcha==='function'){
+          const targetProduct=this.getProducts().find(p=>p.id===order.items[0]?.productId);
+          if(targetProduct)void Promise.resolve(this.onCaptcha(targetProduct)).catch(()=>{});
+        }
         if(typeof this.completePurchaseClaim==='function'&&activeClaims.length){
           for(const c of activeClaims){
             await Promise.resolve(this.completePurchaseClaim(c.claimId,{

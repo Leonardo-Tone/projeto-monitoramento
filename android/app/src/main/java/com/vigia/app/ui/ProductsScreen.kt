@@ -2,7 +2,9 @@ package com.vigia.app.ui
 
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -45,6 +47,7 @@ import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -57,6 +60,7 @@ import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -178,12 +182,20 @@ fun ProductsScreen(
     }
 
     val bannerBg by animateColorAsState(
-        targetValue = if (state.monitoring.running) colors.greenWash else colors.paper,
+        targetValue = when {
+            state.isOffline -> colors.warningWash
+            state.monitoring.running -> colors.greenWash
+            else -> colors.paper
+        },
         animationSpec = tween(220),
         label = "banner_bg",
     )
     val bannerBorder by animateColorAsState(
-        targetValue = if (state.monitoring.running) colors.green.copy(alpha = 0.35f) else colors.line,
+        targetValue = when {
+            state.isOffline -> colors.warning.copy(alpha = 0.45f)
+            state.monitoring.running -> colors.green.copy(alpha = 0.35f)
+            else -> colors.line
+        },
         animationSpec = tween(220),
         label = "banner_border",
     )
@@ -227,16 +239,24 @@ fun ProductsScreen(
                             Column(modifier = Modifier.weight(1f)) {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     MonitoringStatusDot(
-                                        running = state.monitoring.running,
+                                        running = !state.isOffline && state.monitoring.running,
                                         activeColor = colors.green,
-                                        idleColor = colors.muted,
+                                        idleColor = if (state.isOffline) colors.warning else colors.muted,
                                     )
                                     Spacer(Modifier.width(8.dp))
                                     Text(
-                                        text = if (state.monitoring.running) "Monitoramento ativo" else "Monitoramento pausado",
+                                        text = when {
+                                            state.isOffline -> "Sem conexão"
+                                            state.monitoring.running -> "Monitoramento ativo"
+                                            else -> "Monitoramento pausado"
+                                        },
                                         style = MaterialTheme.typography.titleMedium,
                                         fontWeight = FontWeight.Bold,
-                                        color = if (state.monitoring.running) colors.green else colors.ink,
+                                        color = when {
+                                            state.isOffline -> colors.warning
+                                            state.monitoring.running -> colors.green
+                                            else -> colors.ink
+                                        },
                                     )
                                 }
                                 Spacer(Modifier.height(4.dp))
@@ -246,18 +266,22 @@ fun ProductsScreen(
                                     verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(6.dp))
-                                        .clickable { showComputersSheet = true }
+                                        .clickable {
+                                            if (state.isOffline) onRefresh() else showComputersSheet = true
+                                        }
                                         .padding(vertical = 2.dp),
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Default.Computer,
-                                        contentDescription = "Ver computadores",
-                                        tint = if (activePcs <= 0) colors.warning else colors.secondary,
+                                        imageVector = if (state.isOffline) Icons.Default.WifiOff else Icons.Default.Computer,
+                                        contentDescription = if (state.isOffline) "Sem conexão" else "Ver computadores",
+                                        tint = if (state.isOffline || activePcs <= 0) colors.warning else colors.secondary,
                                         modifier = Modifier.size(14.dp),
                                     )
                                     Spacer(Modifier.width(5.dp))
                                     Text(
                                         text = when {
+                                            state.isOffline ->
+                                                "${state.offlineReason ?: "Celular sem acesso à internet"} · toque para tentar"
                                             activePcs <= 0 && state.monitoring.running ->
                                                 "Nenhum PC online · toque para ver"
                                             activePcs <= 0 ->
@@ -268,14 +292,36 @@ fun ProductsScreen(
                                                 "$activePcs PC online · ${state.monitoring.intervalSeconds}s"
                                         },
                                         style = MaterialTheme.typography.bodySmall,
-                                        color = if (activePcs <= 0) colors.warning else colors.secondary,
+                                        color = if (state.isOffline || activePcs <= 0) colors.warning else colors.secondary,
                                     )
                                 }
                             }
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                val canToggle = state.monitoring.running || maxOf(state.monitoring.activePcCount, state.pcs.count { it.online }) > 0
-                                IconButton(onClick = onRefresh) {
-                                    Icon(Icons.Default.Refresh, contentDescription = "Atualizar", tint = colors.secondary)
+                                val canToggle = !state.isOffline && (state.monitoring.running || maxOf(state.monitoring.activePcCount, state.pcs.count { it.online }) > 0)
+                                val refreshRotation = if (state.refreshing) {
+                                    val spin = rememberInfiniteTransition(label = "refresh_spin")
+                                    spin.animateFloat(
+                                        initialValue = 0f,
+                                        targetValue = 360f,
+                                        animationSpec = infiniteRepeatable(
+                                            animation = tween(850, easing = LinearEasing),
+                                            repeatMode = RepeatMode.Restart,
+                                        ),
+                                        label = "refresh_angle",
+                                    ).value
+                                } else {
+                                    0f
+                                }
+                                IconButton(
+                                    onClick = onRefresh,
+                                    enabled = !state.refreshing,
+                                ) {
+                                    Icon(
+                                        Icons.Default.Refresh,
+                                        contentDescription = "Atualizar",
+                                        tint = if (state.refreshing) colors.accent else colors.secondary,
+                                        modifier = Modifier.graphicsLayer { rotationZ = refreshRotation },
+                                    )
                                 }
                                 Button(
                                     onClick = onToggleMonitoring,
@@ -296,6 +342,24 @@ fun ProductsScreen(
                                     Spacer(Modifier.width(4.dp))
                                     Text(if (state.monitoring.running) "Pausar" else "Iniciar")
                                 }
+                            }
+                        }
+                        AnimatedVisibility(visible = state.refreshing) {
+                            Column(modifier = Modifier.fillMaxWidth().padding(top = 10.dp)) {
+                                Text(
+                                    text = "Atualizando…",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = colors.muted,
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                LinearProgressIndicator(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(4.dp)
+                                        .clip(RoundedCornerShape(4.dp)),
+                                    color = colors.accentFill,
+                                    trackColor = colors.line,
+                                )
                             }
                         }
                     }
@@ -526,6 +590,9 @@ fun ProductsScreen(
                 ComputersSection(
                     pcs = state.pcs,
                     onRefresh = onRefresh,
+                    isOffline = state.isOffline,
+                    offlineReason = state.offlineReason,
+                    refreshing = state.refreshing,
                 )
             }
         }

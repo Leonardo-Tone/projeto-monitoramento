@@ -64,18 +64,14 @@ for (const store of ['amazon', 'ml']) {
       await service.add({ store, url: productUrl(store, 1), name: 'Produto Sem Limite', alert: true, target: null });
       const id = service.registry.products[0].id;
 
-      // 1a leitura disponível: ainda não notifica
-      service.observe(id, makeObservation(store, { available: true, price: 200 }));
-      await service.notificationQueue;
-      assert.equal(notices.length, 0);
-
-      // 2a leitura disponível: confirma e notifica 1x
+      // 1a leitura disponível: confirma e notifica 1x imediatamente
       service.observe(id, makeObservation(store, { available: true, price: 200 }));
       await service.notificationQueue;
       assert.equal(notices.length, 1);
       assert.equal(notices[0].title, 'Vigia · produto disponível');
 
-      // 3a leitura disponível: não repete
+      // Leituras seguintes disponíveis: não repete
+      service.observe(id, makeObservation(store, { available: true, price: 200 }));
       service.observe(id, makeObservation(store, { available: true, price: 190 }));
       await service.notificationQueue;
       assert.equal(notices.length, 1);
@@ -109,14 +105,11 @@ for (const store of ['amazon', 'ml']) {
 
       service.observe(id, makeObservation(store, { available: true, price: 95 }));
       await service.notificationQueue;
-      assert.equal(notices.length, 0);
-
-      service.observe(id, makeObservation(store, { available: true, price: 95 }));
-      await service.notificationQueue;
       assert.equal(notices.length, 1);
       assert.equal(notices[0].title, 'Vigia · preço limite atingido');
 
       // Ciclos seguintes continuam dentro do limite: não repete
+      service.observe(id, makeObservation(store, { available: true, price: 95 }));
       service.observe(id, makeObservation(store, { available: true, price: 90 }));
       service.observe(id, makeObservation(store, { available: true, price: 85 }));
       await service.notificationQueue;
@@ -134,26 +127,19 @@ for (const store of ['amazon', 'ml']) {
       const rechecks = [];
       service.recheckHandlers.set(store, p => rechecks.push(p.id));
 
-      // Entra disponível acima do limite (2 leituras)
-      service.observe(id, makeObservation(store, { available: true, price: 140 }));
+      // Entra disponível acima do limite (1 leitura)
       service.observe(id, makeObservation(store, { available: true, price: 140 }));
       await service.notificationQueue;
       assert.equal(notices.length, 0);
 
-      // Preço cai para <= target (1a leitura dispara recheck, não notifica ainda)
-      const rechecksBefore = rechecks.length;
+      // Preço cai para <= target: notifica 1x imediatamente na 1a leitura
       service.observe(id, makeObservation(store, { available: true, price: 100 }));
-      await service.notificationQueue;
-      assert.equal(notices.length, 0);
-      assert.equal(rechecks.length, rechecksBefore + 1);
-
-      // 2a leitura consecutiva <= target: notifica 1x
-      service.observe(id, makeObservation(store, { available: true, price: 99.9 }));
       await service.notificationQueue;
       assert.equal(notices.length, 1);
       assert.equal(notices[0].title, 'Vigia · preço limite atingido');
 
-      // 3a leitura <= target: não repete
+      // Leituras seguintes <= target: não repete
+      service.observe(id, makeObservation(store, { available: true, price: 99.9 }));
       service.observe(id, makeObservation(store, { available: true, price: 99.9 }));
       await service.notificationQueue;
       assert.equal(notices.length, 1);

@@ -1,0 +1,614 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { fileURLToPath } from 'node:url';
+import { dirname, resolve } from 'node:path';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  runAmazonHybridPurchase,
+  AmazonTransientPurchaseError,
+} from '../server/amazon-fast-purchase.mjs';
+import { AmazonWarmSession } from '../server/amazon-warm-session.mjs';
+import {
+  PurchaseManager,
+  computeAmazonRetryDelayMs,
+  isTransientAmazonPreFinalizationError,
+} from '../server/purchase-manager.mjs';
+import { MonitoringGate } from '../server/monitoring-gate.mjs';
+import { MonitoringService } from '../server/service.mjs';
+import { defaults } from '../server/availability.mjs';
+import { crc16 } from '../server/purchase-html.mjs';
+
+const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+const item = {
+  productId: 'amz-h1',
+  itemId: 'B0H3QKR97T',
+  name: 'Produto Híbrido',
+  offerId: 'offer/fast/1',
+  sellerId: 'AMAZON_DIRECT',
+  seller: 'Amazon.com.br',
+  shippedBy: 'Amazon.com.br',
+  quantity: 1,
+  requestedQuantity: 1,
+  limitCents: 15000,
+  unitCents: 14999,
+};
+
+const field = (tag, value) => tag + String(Buffer.byteLength(value)).padStart(2, '0') + value;
+const seal = value => value + '6304' + crc16(value + '6304');
+const validPixCode = seal('000201010212' + field('26', '0014br.gov.bcb.pix' + field('25', 'pix.example.test/charge/1')) + '53039865802BR');
+
+const summaryRow = (label, type, amount) =>
+  `<div class="order-summary-grid"><div class="order-summary-line-term">${label}</div>` +
+  `<div class="order-summary-line-definition"><input name="subtotalLineType" value="${type}">${amount}</div></div>`;
+
+function buildSpcHtml({
+  paymentText = 'Pagando com Pix',
+  installmentsText = '',
+  totalText = 'R$ 149,99',
+  pixDiscount = false,
+  csrf = 'csrf-spc-1',
+  consistencyToken = 'cons-1',
+  deliveryBlocked = false,
+} = {}) {
+  if (deliveryBlocked) {
+    return '<div data-messageid="NoDeliveryOptionAvailableForLineItemMessage">Indisponível no endereço</div>';
+  }
+  return `
+    <div id="selected-payment-methods-list-container"><span id="payment-option-text-default">${paymentText}</span></div>
+    <div id="subtotals"><p>${installmentsText}</p></div>
+    <span id="deliver-to-address-text">Rua Teste, 123</span>
+    <div class="rcx-checkout-delivery-option-a-control-row" data-isselected="true"><input type="radio" value="padrão" checked></div>
+    <div class="lineitem-container">
+      <p class="lineitem-seller-section">Vendido por Amazon.com.br</p>
+      <fieldset name="checkout-quantity-stepper" data-steppervalue="1"><span class="a-stepper-value-live">1</span></fieldset>
+    </div>
+    <span data-testid="Item_asin_0_0_0" class="aok-hidden">${item.itemId}</span>
+    ${summaryRow('Itens:', 'ITEMS_TAX_INCLUSIVE', 'R$ 149,99')}
+    ${summaryRow('Frete:', 'SHIPPING_TAX_INCLUSIVE', 'R$ 0,00')}
+    ${summaryRow('Total:', 'TOTAL_BEFORE_SPECIAL_PAYMENTS_TAX_INCLUSIVE', 'R$ 149,99')}
+    ${pixDiscount ? '<div class="a-row a-color-success"><div class="a-column">Desc. forma pgto</div><div class="a-column"><span data-shimmer-target="ordertotals-amount">-R$ 7,50</span></div></div>' : ''}
+    ${summaryRow('Total do pedido:', '', totalText)}
+    <form id="spc-form" action="/checkout/p/p-701-1234567-1234567/place-order">
+      <input type="hidden" name="anti-csrftoken-a2z" value="${csrf}">
+      ${consistencyToken ? `<input type="hidden" name="consistencyToken" value="${consistencyToken}">` : ''}
+    </form>
+  `;
+}
+
+function buildPayPanels({ selected = 'other_card', cardLastFour = '2454' } = {}) {
+  const formHtml = `
+    <form class="pmts-select-payment-instrument-form">
+      <input type="hidden" name="ppw-widgetState" value="state-123">
+      <div class="pmts-instrument-box">
+        <label><input type="radio" name="ppw-instrumentRowSelection" value="instrumentId=pix&isExpired=false&paymentMethod=Pix" ${selected === 'pix' ? 'checked' : ''}> Pix</label>
+      </div>
+      <div class="pmts-instrument-box">
+        <label><input type="radio" name="ppw-instrumentRowSelection" value="instrumentId=cc2454&isExpired=false&paymentMethod=CC" ${selected === 'target_card' ? 'checked' : ''}> Mastercard terminando em ${cardLastFour}</label>
+        <select name="ppw-installmentsSelection">
+          <option value="2" selected>Em 2x sem juros</option>
+          <option value="">Preço à vista</option>
+        </select>
+      </div>
+      <div class="pmts-instrument-box">
+        <label><input type="radio" name="ppw-instrumentRowSelection" value="instrumentId=cc9999&isExpired=false&paymentMethod=CC" ${selected === 'other_card' ? 'checked' : ''}> Visa terminando em 9999</label>
+      </div>
+    </form>
+  `;
+  return JSON.stringify({ panels: [{ id: 'checkout-payment-option-panel', content: formHtml }] });
+}
+
+function makeMockWarmSession({ initialToken = 'csrf-cached-1', pixHtml = '', pixCode = validPixCode } = {}) {
+  let token = initialToken;
+  let currentUrl = 'https://www.amazon.com.br/';
+  let copied = false;
+  const page = {
+    url: () => currentUrl,
+    isClosed: () => false,
+    async goto(next) { currentUrl = next; return { status: () => 200 }; },
+    async evaluate(fn, arg) {
+      if (arg === 'arm') return true;
+      if (arg === 'read') return copied ? pixCode : null;
+      if (arg === 'clear') return null;
+      if (!arg) return '123-4567890-1234567';
+      return null;
+    },
+    async $(selector) {
+      if (selector.includes('Upx-Prepare-PrimaryButton')) {
+        return {
+          async click() { copied = true; },
+          async dispose() {},
+        };
+      }
+      return null;
+    },
+    target: () => ({
+      async createCDPSession() {
+        return {
+          async send(cmd) {
+            if (cmd === 'DOM.getDocument') return { root: { nodeId: 1 } };
+            return { outerHTML: pixHtml };
+          },
+          async detach() {},
+        };
+      },
+    }),
+  };
+  const scheduledCleanups = [];
+  return {
+    scheduledCleanups,
+    async acquirePage() {
+      return {
+        page,
+        getCsrfToken: async ({ force = false } = {}) => {
+          if (force) return 'csrf-refreshed-2';
+          if (!token) throw new Error('sem token');
+          return token;
+        },
+        setCsrfToken: async (next) => { token = next; },
+        dropCsrfToken: () => { token = null; },
+      };
+    },
+    scheduleSurgicalCartCleanup(asin) {
+      scheduledCleanups.push(asin);
+    },
+  };
+}
+
+test('hotBuyNow uses offerId, recovers from blinking checkout via HOT_HAMMER, bypasses Prime, selects Pix via AJAX and captures EMV code', async () => {
+  const settings = defaults();
+  settings.amazon.purchase.enabled = true;
+  settings.amazon.purchase.paymentMethod = 'pix';
+
+  const calls = [];
+  let buyNowHits = 0;
+  const pixPortalHtml = '<h2 data-testid="heading">Total a pagar: R$ 142,49</h2><svg data-testid="qr-code"></svg><div data-testid="Upx-Prepare-PrimaryButton"><button>Copiar código</button></div>';
+  const warmSession = makeMockWarmSession({ pixHtml: pixPortalHtml });
+
+  const httpClient = async ({ url, method, body }) => {
+    calls.push({ url, method, body });
+    if (url === '/checkout/entry/buynow') {
+      buyNowHits++;
+      const parsed = new URLSearchParams(body);
+      assert.equal(parsed.get('offerListingID'), 'offer/fast/1');
+      assert.equal(parsed.get('items[0.base][offerListingId]'), 'offer/fast/1');
+      if (buyNowHits === 1) {
+        return { status: 200, url: 'https://www.amazon.com.br/checkout/p/p-701-1234567-1234567/spc', html: '<div>piscou sem spc-form</div>' };
+      }
+      return {
+        status: 200,
+        url: 'https://www.amazon.com.br/checkout/p/p-701-1234567-1234567/pip',
+        html: '<div id="CheckoutPrimeInterstitial"><a id="prime-decline-button" href="/decline">Não</a></div>',
+      };
+    }
+    if (url.startsWith('/hp/wlp/pipeline/signups')) {
+      return { status: 200, url: 'https://www.amazon.com.br/hp/wlp/pipeline/signups', html: '{"success":true}' };
+    }
+    if (url.startsWith('/checkout/p/p-701-1234567-1234567/prime/handler')) {
+      return {
+        status: 200,
+        url: 'https://www.amazon.com.br/checkout/p/p-701-1234567-1234567/spc',
+        html: buildSpcHtml({ paymentText: 'Pagando com Visa terminando em 9999' }),
+      };
+    }
+    if (url.startsWith('/checkout/p/p-701-1234567-1234567/pay?')) {
+      return { status: 200, url, html: buildPayPanels({ selected: 'other_card' }) };
+    }
+    if (url.startsWith('/checkout/p/p-701-1234567-1234567/pay/continue')) {
+      const parsed = new URLSearchParams(body);
+      assert.equal(parsed.get('ppw-instrumentRowSelection'), 'instrumentId=pix&isExpired=false&paymentMethod=Pix');
+      return {
+        status: 200,
+        url,
+        html: JSON.stringify({
+          panels: [
+            { id: 'checkout-payment-option-panel', content: 'Pix' },
+            { id: 'spc', content: buildSpcHtml({ paymentText: 'Pagando com Pix', totalText: 'R$ 142,49', pixDiscount: true, consistencyToken: 'cons-pix-ok' }) },
+          ],
+        }),
+      };
+    }
+    if (url.includes('/place-order')) {
+      const parsed = new URLSearchParams(body);
+      assert.equal(parsed.get('consistencyToken'), 'cons-pix-ok');
+      assert.equal(parsed.get('placeYourOrder1'), '1');
+      assert.ok(url.includes('isBuyNow=1'));
+      return { status: 200, url: 'https://www.amazon.com.br/payments-portal/pix?purchaseId=701-1234567-1234567', html: pixPortalHtml };
+    }
+    throw new Error(`URL inesperada: ${url}`);
+  };
+
+  const stages = [];
+  const result = await runAmazonHybridPurchase({
+    order: { id: 'o1', store: 'amazon', payment: 'pix', items: [item] },
+    settings,
+    projectRoot,
+    signal: new AbortController().signal,
+    stage: async (s) => stages.push(s),
+    warmSession,
+    httpClient,
+    hotGapMs: 0,
+  });
+
+  assert.equal(buyNowHits, 2);
+  assert.equal(result.payment, 'pix');
+  assert.equal(result.paid, false);
+  assert.equal(result.code, validPixCode);
+  assert.equal(result.totalCents, 14249);
+  assert.ok(result.orderReferences.includes('701-1234567-1234567'));
+  assert.ok(stages.includes('FINALIZING'));
+  assert.equal(warmSession.scheduledCleanups.length, 0);
+});
+
+test('hotBuyNow refreshes expired CSRF on 403 via PDP, switches card 9999 -> 2454 forcing Preço à vista and finishes CARD_PAID', async () => {
+  const settings = defaults();
+  settings.amazon.purchase.enabled = true;
+  settings.amazon.purchase.paymentMethod = 'credit_card';
+  settings.amazon.purchase.cardLastFour = '2454';
+
+  const warmSession = makeMockWarmSession({ initialToken: 'stale-csrf' });
+  let buyAttempt = 0;
+
+  const httpClient = async ({ url, body }) => {
+    if (url === '/checkout/entry/buynow') {
+      buyAttempt++;
+      const parsed = new URLSearchParams(body);
+      if (buyAttempt === 1) {
+        assert.equal(parsed.get('anti-csrftoken-a2z'), 'stale-csrf');
+        return { status: 403, url, html: 'CSRF expired' };
+      }
+      assert.equal(parsed.get('anti-csrftoken-a2z'), 'fresh-from-pdp');
+      return {
+        status: 200,
+        url: 'https://www.amazon.com.br/checkout/p/p-702-9999999-1111111/spc',
+        html: buildSpcHtml({ paymentText: 'Pagando com Visa 9999', installmentsText: 'Em 2x sem juros' }),
+      };
+    }
+    if (url.startsWith(`/dp/${item.itemId}`)) {
+      return {
+        status: 200,
+        url: `https://www.amazon.com.br/dp/${item.itemId}`,
+        html: `<meta name="anti-csrftoken-a2z" content="fresh-from-pdp"><form id="addToCart"><input name="offerListingID" value="offer/fast/1"><input type="submit" name="submit.buy-now" id="buy-now-button"></form>`,
+      };
+    }
+    if (url.startsWith('/checkout/p/p-702-9999999-1111111/pay?')) {
+      return { status: 200, url, html: buildPayPanels({ selected: 'other_card', cardLastFour: '2454' }) };
+    }
+    if (url.startsWith('/checkout/p/p-702-9999999-1111111/pay/continue')) {
+      const parsed = new URLSearchParams(body);
+      assert.equal(parsed.get('ppw-instrumentRowSelection'), 'instrumentId=cc2454&isExpired=false&paymentMethod=CC');
+      assert.equal(parsed.get('ppw-installmentsSelection'), '');
+      return {
+        status: 200,
+        url,
+        html: buildSpcHtml({ paymentText: 'Pagando com Mastercard 2454', installmentsText: 'Preço à vista', consistencyToken: 'cons-cc-2454' }),
+      };
+    }
+    if (url.includes('/place-order')) {
+      return {
+        status: 200,
+        url: 'https://www.amazon.com.br/checkout/p/p-702-9999999-1111111/thankyou',
+        html: '<div id="widget-purchaseSummary" class="a-alert-success"><h1>Pedido realizado! Obrigado.</h1><span>702-9999999-1111111</span></div>',
+      };
+    }
+    throw new Error(`URL inesperada: ${url}`);
+  };
+
+  const result = await runAmazonHybridPurchase({
+    order: { id: 'o2', store: 'amazon', payment: 'credit_card', items: [item] },
+    settings,
+    projectRoot,
+    signal: new AbortController().signal,
+    stage: async () => {},
+    warmSession,
+    httpClient,
+    hotGapMs: 0,
+  });
+
+  assert.equal(buyAttempt, 2);
+  assert.equal(result.payment, 'credit_card');
+  assert.equal(result.paid, true);
+  assert.equal(result.totalCents, 14999);
+  assert.ok(result.orderReferences.includes('702-9999999-1111111'));
+});
+
+test('Hybrid runner enforces validateAmazonReview and never submits place-order on price divergence; schedules surgical cleanup', async () => {
+  const settings = defaults();
+  settings.amazon.purchase.enabled = true;
+  settings.amazon.purchase.paymentMethod = 'credit_card';
+  settings.amazon.purchase.cardLastFour = '2454';
+
+  const warmSession = makeMockWarmSession();
+  let placeOrderCalled = false;
+
+  const httpClient = async ({ url }) => {
+    if (url === '/checkout/entry/buynow') {
+      return {
+        status: 200,
+        url: 'https://www.amazon.com.br/checkout/p/p-703-1111111-2222222/spc',
+        // Preço divergente (R$ 199,99 ao invés de R$ 149,99)
+        html: buildSpcHtml({ paymentText: 'Pagando com Mastercard 2454', installmentsText: 'Em 1x sem juros', totalText: 'R$ 199,99' }),
+      };
+    }
+    if (url.includes('/place-order')) {
+      placeOrderCalled = true;
+    }
+    throw new Error(`URL inesperada: ${url}`);
+  };
+
+  await assert.rejects(
+    () => runAmazonHybridPurchase({
+      order: { id: 'o3', store: 'amazon', payment: 'credit_card', items: [item] },
+      settings,
+      projectRoot,
+      signal: new AbortController().signal,
+      stage: async () => {},
+      warmSession,
+      httpClient,
+      hotGapMs: 0,
+    }),
+    /conciliados/
+  );
+  assert.equal(placeOrderCalled, false);
+  assert.deepEqual(warmSession.scheduledCleanups, [item.itemId]);
+});
+
+test('Hybrid runner falls back to Puppeteer visual flow on pre-FINALIZING AJAX schema change, but NEVER after FINALIZING', async () => {
+  const settings = defaults();
+  settings.amazon.purchase.enabled = true;
+  settings.amazon.purchase.paymentMethod = 'pix';
+
+  let fallbackCalls = 0;
+  const fallbackRunner = async () => {
+    fallbackCalls++;
+    return { payment: 'pix', paid: false, code: validPixCode, items: [item], totalCents: 14249 };
+  };
+
+  // 1) Pré-FINALIZING: /pay devolve HTML desconhecido -> aciona fallbackRunner
+  const warm1 = makeMockWarmSession();
+  const res1 = await runAmazonHybridPurchase({
+    order: { id: 'o4', store: 'amazon', payment: 'pix', items: [item] },
+    settings,
+    projectRoot,
+    signal: new AbortController().signal,
+    stage: async () => {},
+    warmSession: warm1,
+    fallbackRunner,
+    httpClient: async ({ url }) => {
+      if (url === '/checkout/entry/buynow') {
+        return {
+          status: 200,
+          url: 'https://www.amazon.com.br/checkout/p/p-704-1111111-2222222/spc',
+          html: buildSpcHtml({ paymentText: 'Pagando com Visa 9999' }),
+        };
+      }
+      if (url.includes('/pay?')) {
+        return { status: 200, url, html: '<div>Layout desconhecido da Amazon</div>' };
+      }
+      throw new Error(`URL inesperada: ${url}`);
+    },
+    hotGapMs: 0,
+  });
+  assert.equal(fallbackCalls, 1);
+  assert.equal(res1.payment, 'pix');
+
+  // 2) Pós-FINALIZING: place-order falha -> NÃO chama fallbackRunner
+  const warm2 = makeMockWarmSession();
+  await assert.rejects(
+    () => runAmazonHybridPurchase({
+      order: { id: 'o5', store: 'amazon', payment: 'pix', items: [item] },
+      settings,
+      projectRoot,
+      signal: new AbortController().signal,
+      stage: async () => {},
+      warmSession: warm2,
+      fallbackRunner,
+      httpClient: async ({ url }) => {
+        if (url === '/checkout/entry/buynow') {
+          return {
+            status: 200,
+            url: 'https://www.amazon.com.br/checkout/p/p-705-1111111-2222222/spc',
+            html: buildSpcHtml({ paymentText: 'Pagando com Pix', totalText: 'R$ 142,49', pixDiscount: true }),
+          };
+        }
+        if (url.includes('/place-order')) {
+          throw new Error('Conexão encerrada após envio');
+        }
+        throw new Error(`URL inesperada: ${url}`);
+      },
+      hotGapMs: 0,
+    }),
+    /Conexão encerrada/
+  );
+  assert.equal(fallbackCalls, 1);
+});
+
+test('PurchaseManager Attack Window retries transient errors with progressive backoff up to 45s, keeps auto=true on exhaustion, and never pauses MonitoringGate', async () => {
+  const settings = defaults();
+  settings.amazon.purchase.enabled = true;
+  settings.amazon.purchase.paymentMethod = 'pix';
+
+  const prod = {
+    id: 'p-amz-1',
+    store: 'amazon',
+    code: item.itemId,
+    auto: true,
+    available: true,
+    eligible: true,
+    name: item.name,
+    target: 150,
+    quantity: 1,
+    lastCheckedAt: new Date().toISOString(),
+    amazonOffers: [{
+      offerId: 'offer/1',
+      sellerId: 'AMAZON_DIRECT',
+      vendedor: 'Amazon.com.br',
+      enviadoPor: 'Amazon.com.br',
+      categoria: 'AMAZON_DIRETA',
+      precoNormalCentavos: 14999,
+      minQty: 1,
+      maxQty: 2,
+    }],
+  };
+
+  // Verifica cálculo de backoff (progressivo até 45s e 45s imediato em HTTP 503)
+  assert.equal(computeAmazonRetryDelayMs(1, new AmazonTransientPurchaseError('OUT_OF_STOCK', 'sem estoque'), { jitter: 0 }), 1000);
+  assert.equal(computeAmazonRetryDelayMs(8, new AmazonTransientPurchaseError('OUT_OF_STOCK', 'sem estoque'), { jitter: 0 }), 45000);
+  assert.equal(computeAmazonRetryDelayMs(1, new AmazonTransientPurchaseError('HTTP_503', 'HTTP 503', { status: 503 }), { jitter: 0 }), 45000);
+  assert.equal(isTransientAmazonPreFinalizationError(Object.assign(new Error('Captcha'), { code: 'CAPTCHA' })), false);
+
+  const registry = { schemaVersion: 1, products: [prod], purchaseOrders: [] };
+  const delays = [];
+  let pauseCalls = 0;
+  let attempts = 0;
+  const gate = new MonitoringGate();
+  const warmStub = { cleanups: [], scheduleSurgicalCartCleanup: asin => warmStub.cleanups.push(asin) };
+
+  const manager = new PurchaseManager({
+    registry,
+    save: async () => {},
+    projectRoot,
+    dataDirectory: 'test',
+    getSettings: () => settings,
+    getProducts: () => registry.products,
+    getExpectedStores: () => ['amazon'],
+    isPurchaseProfileOpen: () => false,
+    notify: async () => {},
+    amazonWarmSession: warmStub,
+    amazonAttackMaxAttempts: 3,
+    sleep: async (ms) => { delays.push(ms); },
+    pauseMonitoring: async () => { pauseCalls++; return () => {}; },
+    amazonRunner: async () => {
+      attempts++;
+      if (attempts === 1) throw new AmazonTransientPurchaseError('OUT_OF_STOCK', 'sem estoque');
+      throw new AmazonTransientPurchaseError('HTTP_503', 'A Amazon retornou HTTP 503.', { status: 503 });
+    },
+  });
+
+  manager.resetCycles();
+  await manager.triggerAmazonProduct(prod);
+  await manager.task;
+
+  assert.equal(pauseCalls, 0);
+  assert.equal(gate.paused, false);
+  assert.equal(attempts, 3);
+  assert.equal(delays.length, 2);
+  assert.ok(delays[0] >= 850 && delays[0] <= 1150);
+  assert.equal(delays[1], 45000);
+  assert.equal(registry.purchaseOrders[0].status, 'CANCELLED');
+  assert.equal(prod.auto, true);
+  assert.deepEqual(warmStub.cleanups, [item.itemId]);
+
+  // Próximo restock ainda encontra o produto elegível (CANCELLED não bloqueia)
+  let boughtOnNext = false;
+  manager.amazonRunner = async ({ stage }) => {
+    boughtOnNext = true;
+    await stage('FINALIZING', 'Finalizando');
+    return { payment: 'pix', paid: false, code: validPixCode, items: [{ ...item, productId: prod.id }], totalCents: 14249 };
+  };
+  await manager.triggerAmazonProduct(prod);
+  await manager.task;
+  assert.equal(boughtOnNext, true);
+  assert.equal(registry.purchaseOrders[1].status, 'PIX_PENDING');
+  assert.equal(prod.auto, false);
+});
+
+test('AmazonWarmSession suspends cleanly on manual purchase login, rewarms on close, and surgically removes only Vigia ASINs from cart', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'vigia-warm-'));
+  const events = [];
+  const ewcUpdates = [];
+  let manualLoginOpen = false;
+  let amazonRunning = true;
+
+  const fakePage = {
+    url: () => 'https://www.amazon.com.br/',
+    isClosed: () => false,
+    async evaluateOnNewDocument() {},
+    async goto() { return { status: () => 200 }; },
+    async content() { return '<html><title>Amazon.com.br</title></html>'; },
+    async close() { events.push('page-closed'); },
+    async evaluate(fn, arg) {
+      if (!arg) return 'sid-123';
+      if (arg.url?.startsWith('/dp/')) {
+        return { status: 200, url: 'https://www.amazon.com.br/dp/B0H3QKR97T', html: '<meta name="anti-csrftoken-a2z" content="csrf-warm-ok">' };
+      }
+      if (arg.targetAsins) {
+        ewcUpdates.push(arg.targetAsins);
+        return { removed: arg.targetAsins.length };
+      }
+      return null;
+    },
+  };
+
+  const warm = new AmazonWarmSession({
+    projectRoot,
+    dataDirectory: dir,
+    getSettings: () => ({ amazon: { purchase: { enabled: true } } }),
+    getProducts: () => [{ store: 'amazon', code: item.itemId, auto: true }],
+    isAmazonRunning: () => amazonRunning,
+    isPurchaseProfileOpen: () => manualLoginOpen,
+    cartCleanupDelayMs: 50,
+    launcher: async () => {
+      events.push('launch-headless');
+      const browser = new EventEmitter();
+      browser.newPage = async () => fakePage;
+      browser.close = async () => { events.push('close-headless'); browser.emit('disconnected'); };
+      return { browser };
+    },
+  });
+
+  try {
+    await warm.sync();
+    assert.deepEqual(events, ['launch-headless']);
+    const ctx = await warm.acquirePage();
+    assert.equal(await ctx.getCsrfToken(), 'csrf-warm-ok');
+
+    // Simula limpeza cirúrgica real executando o regex do /cart/ewc/compact em VM
+    const compactHtml = [
+      '<meta name="anti-csrftoken-a2z" content="ewc-csrf">',
+      '<div data-asin="B0PERSONAL1" data-itemid="11111111-1111-1111-1111-111111111111" data-quantity="2"></div>',
+      `<div data-itemid="22222222-2222-2222-2222-222222222222" data-asin="${item.itemId}" data-quantity="1"></div>`,
+    ].join('');
+    const matched = [...compactHtml.matchAll(/<div\b[^>]*data-asin="([A-Z0-9]{10})"[^>]*>/gi)]
+      .map(m => ({
+        asin: m[1].toUpperCase(),
+        id: (m[0].match(/data-itemid="([A-Za-z0-9-]+)"/i) || [])[1] || '',
+      }))
+      .filter(row => row.id && row.asin === item.itemId);
+    assert.deepEqual(matched, [{ asin: item.itemId, id: '22222222-2222-2222-2222-222222222222' }]);
+
+    await warm.runSurgicalCartCleanup([item.itemId]);
+    assert.deepEqual(ewcUpdates, [[item.itemId]]);
+
+    // Abertura do login manual suspende a sessão headless e reaquece ao fechar
+    const registry = { schemaVersion: 1, products: [{ id: 'a1', store: 'amazon', code: item.itemId, url: 'https://www.amazon.com.br/dp/' + item.itemId, name: 'Test', auto: true, target: 150 }], purchaseOrders: [] };
+    registry.settings = defaults();
+    registry.settings.amazon.purchase.enabled = true;
+    const service = new MonitoringService({
+      registry,
+      save: async () => {},
+      projectRoot,
+      dataDirectory: dir,
+      amazonWarmSession: warm,
+      notifier: async () => {},
+      loginOpener: async () => {
+        manualLoginOpen = true;
+        const b = new EventEmitter();
+        b.close = async () => { manualLoginOpen = false; b.emit('disconnected'); };
+        return b;
+      },
+    });
+    await service.openLogin('amazon', 'purchase');
+    assert.ok(events.includes('close-headless'));
+    await service.closeLogin('amazon', 'purchase');
+    await new Promise(r => setTimeout(r, 30));
+    assert.equal(events.filter(e => e === 'launch-headless').length, 2);
+    await service.close();
+  } finally {
+    amazonRunning = false;
+    await warm.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

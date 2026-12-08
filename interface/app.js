@@ -79,9 +79,19 @@ async function api(path,method='GET',body){
   if(!response.ok)throw new Error(response.status===404&&path==='settings'?'O serviço local está desatualizado. Reinicie o Vigia para reconectar.':result.error??'O serviço local não respondeu.');
   return result;
 }
+let productEditQueue=Promise.resolve();
+let pendingProductEditsCount=0;
+const pendingControlPatches=new Map();
+function mergePendingControlPatches(list){
+  if(!pendingControlPatches.size)return list;
+  return list.map(p=>{
+    const pending=pendingControlPatches.get(p.id);
+    return pending?{...p,...pending}:p;
+  });
+}
 function applyState(next){
   if(next.token)token=next.token;
-  state=next;products=next.products;monitoring=next.running;serviceOutdated=!(next.apiVersion>=requiredApiVersion);connected=!serviceOutdated;
+  state=next;products=mergePendingControlPatches(next.products);monitoring=next.running;serviceOutdated=!(next.apiVersion>=requiredApiVersion);connected=!serviceOutdated;
   for(const event of next.events??[]){
     if(!seenEvents.has(event.id)){
       seenEvents.add(event.id);
@@ -96,6 +106,40 @@ function applyState(next){
   eventsPrimed=true;
   renderDesktopPrefs();
   render();updateMonitor();updateAccounts();renderPurchases();updateAuth();
+}
+function queueProductControlPatch(id,patch){
+  if(serviceOutdated)return Promise.reject(new Error(outdatedServiceMessage));
+  const merged={...(pendingControlPatches.get(id)??{}),...patch};
+  pendingControlPatches.set(id,merged);
+  pendingProductEditsCount++;
+  const run=productEditQueue.then(async()=>{
+    try{
+      const next=await api('products/'+encodeURIComponent(id),'PATCH',patch);
+      const cur=pendingControlPatches.get(id);
+      if(cur){
+        for(const [k,v] of Object.entries(patch)){
+          if(cur[k]===v)delete cur[k];
+        }
+        if(!Object.keys(cur).length)pendingControlPatches.delete(id);
+      }
+      pendingProductEditsCount=Math.max(0,pendingProductEditsCount-1);
+      applyState(next);
+      return next;
+    }catch(error){
+      const cur=pendingControlPatches.get(id);
+      if(cur){
+        for(const [k,v] of Object.entries(patch)){
+          if(cur[k]===v)delete cur[k];
+        }
+        if(!Object.keys(cur).length)pendingControlPatches.delete(id);
+      }
+      pendingProductEditsCount=Math.max(0,pendingProductEditsCount-1);
+      if(state)products=mergePendingControlPatches(state.products);
+      throw error;
+    }
+  });
+  productEditQueue=run.catch(()=>{});
+  return run;
 }
 async function action(path,method='POST',body){
   if(serviceOutdated)throw new Error(outdatedServiceMessage);
@@ -290,7 +334,7 @@ $('product-list').addEventListener('change',async e=>{
   else if(el.dataset.action==='target'){const value=parseMoney(el.value);if(Number.isNaN(value)){toast('Preço não salvo. Use um valor como 1.299,90.');render();return;}patch={target:value};}
   else if(['alert','auto'].includes(el.dataset.action)){if(el.dataset.action==='auto'&&el.checked&&p.target===null){el.checked=false;toast('Defina primeiro um preço limite.');return;}patch={[el.dataset.action]:el.checked};}
   else return;
-  try{await action('products/'+encodeURIComponent(p.id),'PATCH',patch);if(monitoring)toast('Alteração salva para o próximo ciclo.');else if(patch.auto)toast('Produto habilitado. Confira a compra automática nas configurações da loja.');}
+  try{await queueProductControlPatch(p.id,patch);if(monitoring)toast('Alteração salva para o próximo ciclo.');else if(patch.auto)toast('Produto habilitado. Confira a compra automática nas configurações da loja.');}
   catch(error){toast(error.message);render();}
 });
 $('product-list').addEventListener('click',e=>{

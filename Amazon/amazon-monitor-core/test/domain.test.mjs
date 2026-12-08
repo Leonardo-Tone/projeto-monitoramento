@@ -22,9 +22,14 @@ function observacao(total, ofertas) {
         destaqueExclusivo: false, ofertas };
 }
 
-test("hash instável não gera evento de preço", () => {
-    const anterior = construirSnapshot(observacao(1, [oferta("S1", "TERCEIRO_ENVIO_AMAZON", 16000, "hash-a")]), produto);
-    const atual = construirSnapshot(observacao(1, [oferta("S1", "TERCEIRO_ENVIO_AMAZON", 16000, "hash-b")]), produto);
+test("hash instável não gera evento de preço e preserva offerId", () => {
+    const o1 = { ...oferta("S1", "TERCEIRO_ENVIO_AMAZON", 16000, "hash-a"), offerId: "oid-1" };
+    const o2 = { ...oferta("S1", "TERCEIRO_ENVIO_AMAZON", 16000, "hash-b"), offerId: "oid-2" };
+    const anterior = construirSnapshot(observacao(1, [o1]), produto);
+    const atual = construirSnapshot(observacao(1, [o2]), produto);
+    assert.equal(anterior.ofertas[0].offerId, "oid-1");
+    assert.equal(atual.ofertas[0].offerId, "oid-2");
+    assert.equal(atual.melhoresVisiveis.TERCEIRO_ENVIO_AMAZON.offerId, "oid-2");
     assert.deepEqual(gerarMudancas(anterior, atual), []);
 });
 

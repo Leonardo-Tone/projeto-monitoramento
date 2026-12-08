@@ -851,3 +851,107 @@ test('Amazon HTML redaction hides cardholder name, expiry date, and card last fo
   assert.doesNotMatch(redacted, /2454|JOAO DA SILVA|08\/2029|Mastercard|701-1234567-1234567|secret/);
 });
 
+test('Amazon fallback adds single-seller BuyBox offer when #aod-ingress-link is absent (29/11 scenario)', async () => {
+  const base = 'https://www.amazon.com.br';
+  const direct = { ...item, sellerId: 'AMAZON_DIRECT', seller: 'Amazon.com.br', shippedBy: 'Amazon.com.br' };
+  let url = '';
+  let cartAdded = false;
+  let finalClicks = 0;
+
+  const singlePage = () => ({
+    url: () => url,
+    async evaluateOnNewDocument() {},
+    on() {},
+    async bringToFront() {},
+    async goto(next) { url = next; return { status: () => 200 }; },
+    target: () => ({
+      async createCDPSession() {
+        return {
+          async send(cmd) {
+            if (cmd === 'DOM.getDocument') return { root: { nodeId: 1 } };
+            if (url.includes('/cart')) {
+              const row = cartAdded
+                ? `<div class="sc-list-item" data-asin="${item.itemId}" data-itemid="cart-bb-1" data-isselected="1" data-quantity="1" data-outofstock="0" data-displayprice="270.90" data-encoded-offering="buybox-oid-1"><span>Amazon.com.br</span></div>`
+                : '';
+              return { outerHTML: `<div id="sc-active-cart">${row}</div>` };
+            }
+            if (url.includes('/checkout')) {
+              return { outerHTML: reviewHtml.replace('Midgard Toys', 'Amazon.com.br') };
+            }
+            if (url.includes('/payments-portal')) return { outerHTML: pixHtml };
+            return { outerHTML: '<html><body><h1>BuyBox Único</h1></body></html>' };
+          },
+          async detach() {},
+        };
+      },
+    }),
+    async evaluateHandle(fn, args) {
+      const sel = args?.selector || '';
+      if (sel.includes('aod-ingress')) return { asElement: () => null, async dispose() {} };
+      if (sel === 'form#addToCart') {
+        const atcInput = {
+          disabled: false,
+          getClientRects: () => [{}],
+          closest: target => target === 'form#addToCart' ? form : null,
+          asElement() { return this; },
+          async dispose() {},
+          async evaluate(cb) {
+            return runInNewContext(`(${cb.toString()})`, {})(atcInput);
+          },
+          async click() { cartAdded = true; },
+        };
+        const form = {
+          querySelector: q => {
+            if (q.includes('add-to-cart')) return atcInput;
+            if (q.includes('ASIN')) return { value: item.itemId };
+            if (q.includes('offerListingID') || q.includes('offerListingId')) return { value: 'buybox-oid-1' };
+            if (q.includes('merchantID')) return { value: 'A1ZZFT5FULY4LN' };
+            return null;
+          },
+          querySelectorAll: () => [],
+        };
+        const doc = {
+          querySelector: q => {
+            if (q === 'form#addToCart') return form;
+            if (q.includes('tabular-buybox')) return { textContent: 'Amazon.com.br', querySelector: () => null };
+            if (q.includes('corePrice')) return { textContent: 'R$ 270,90' };
+            return null;
+          },
+        };
+        const found = runInNewContext(`(${fn.toString()})`, { document: doc, location: { origin: base } })(args);
+        assert.equal(found, atcInput);
+        return found;
+      }
+      if (sel.includes('proceedToRetailCheckout')) {
+        return { asElement() { return this; }, async dispose() {}, async click() { url = base + '/checkout/p/p-701-1234567-1234567/spc'; } };
+      }
+      if (sel.includes('SPC_selectPlaceOrder')) {
+        return { asElement() { return this; }, async dispose() {}, async click() { finalClicks++; url = base + '/payments-portal/pix'; } };
+      }
+      if (sel.includes('Upx-Prepare-PrimaryButton')) {
+        return { asElement() { return this; }, async dispose() {}, async click() {} };
+      }
+      return { asElement: () => null, async dispose() {} };
+    },
+    async evaluate(_fn, action) {
+      if (action === 'arm') return true;
+      if (action === 'read') return code;
+      return null;
+    },
+  });
+
+  const result = await runAmazonPurchase({
+    launcher: async () => ({ browser: { newPage: async () => singlePage(), close: async () => {} } }),
+    stage: async () => {},
+    headlessMode: '0',
+    order: { items: [direct], payment: 'pix' },
+    settings,
+    projectRoot,
+  });
+
+  assert.equal(cartAdded, true);
+  assert.equal(finalClicks, 1);
+  assert.equal(result.code, code);
+  assert.equal(result.totalCents, 25735);
+});
+

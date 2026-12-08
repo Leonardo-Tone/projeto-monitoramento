@@ -8,6 +8,7 @@ function inteiro(valor) {
 function resumoOferta(oferta, precoConsideradoCentavos = null) {
     if (!oferta) return null;
     return {
+        offerId: oferta.offerId ?? null,
         sellerId: oferta.sellerId ?? null,
         vendedor: oferta.vendedor,
         enviadoPor: oferta.enviadoPor,
@@ -108,6 +109,7 @@ export function construirSnapshot(dados, produto, horario = new Date().toISOStri
         // Última fotografia observada, útil para UI; offerHash é informativo,
         // não é identidade estável de produto ou vendedor.
         ofertas: ofertas.map(o => ({
+            offerId: o.offerId ?? null,
             offerHash: o.offerHash ?? null,
             sellerId: o.sellerId ?? null,
             vendedor: o.vendedor,

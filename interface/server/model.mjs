@@ -92,7 +92,7 @@ export function amazonObservation(snapshot) {
     observation:offer?'OFERTA_VISIVEL':'NAO_OBSERVADO',coverage:snapshot.cobertura,amazonOffers:snapshot.ofertas??[]};
 }
 
-// Two consecutive valid ML observations; errors and identity mismatches reset candidates.
+// Single valid ML observation confirms availability/target; errors and identity mismatches reset pending state.
 export function confirmML(product,result) {
   const previous=product.mlConfirmation??{confirmed:null,pending:null,count:0};
   if(result.error||!['available','unavailable'].includes(result.observation)) {
@@ -102,14 +102,11 @@ export function confirmML(product,result) {
   // Display-name improvements must not look like a new seller or trigger an alert.
   if(result.sellerId!=null){
     if(previous.confirmed?.seller===`Vendedor ${sellerIdentity}`)previous.confirmed.seller=sellerIdentity;
-    if(previous.pending){try{const pending=JSON.parse(previous.pending);if(pending.seller===`Vendedor ${sellerIdentity}`){pending.seller=sellerIdentity;previous.pending=JSON.stringify(pending);}}catch{/* Older invalid pending signatures will be replaced. */}}
   }
   const current={available:result.available===true&&result.eligible!==false,withinTarget:result.available===true&&result.eligible!==false&&product.target!==null&&result.price!==null&&result.price<=product.target,seller:sellerIdentity};
   const signature=JSON.stringify(current);
-  const count=signature===previous.pending?previous.count+1:1;
-  if(count<2){product.mlConfirmation={...previous,pending:signature,count};return [];}
   const before=previous.confirmed;
-  product.mlConfirmation={confirmed:current,pending:signature,count:2};
+  product.mlConfirmation={confirmed:current,pending:signature,count:1};
   const events=[];
   if(current.available&&(!before?.available||before.seller!==current.seller))events.push('DISPONIBILIDADE_CONFIRMADA');
   if(current.withinTarget&&!before?.withinTarget)events.push('ALVO_ATINGIDO');

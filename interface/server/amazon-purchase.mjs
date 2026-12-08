@@ -45,6 +45,7 @@ export function amazonCandidates(products, orders, freshIds, settings, now = Dat
     const offer = offers[0];
     if (offer) items.push({
       productId: product.id, itemId: product.code, name: product.title || product.name || product.code,
+      offerId: offer.offerId ?? null,
       sellerId: offer.sellerId, seller: offer.vendedor, shippedBy: offer.enviadoPor,
       quantity, requestedQuantity: quantity, limitCents, unitCents: offer.precoNormalCentavos,
     });
@@ -149,6 +150,58 @@ async function findOffer(page, item) {
     }
     return found.length === 1 ? found[0] : null;
   }, item);
+  const element = handle.asElement();
+  if (!element) await handle.dispose();
+  return element;
+}
+
+async function findBuyBoxOffer(page, item) {
+  const handle = await page.evaluateHandle(({ selector, sellerId, seller, itemId, quantity, unitCents }) => {
+    const normalized = text => (text ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
+    const form = document.querySelector(selector);
+    if (!form) return null;
+    const input = form.querySelector('#add-to-cart-button, input[name="submit.add-to-cart"]');
+    if (!input?.getClientRects().length || input.disabled || input.closest('.a-button-disabled, [aria-disabled="true"], [hidden]')) return null;
+    const formAsin = form.querySelector('input[name="ASIN"], input[name="items[0.base][asin]"]')?.value;
+    if (formAsin && formAsin !== itemId) return null;
+    const oid = form.querySelector('input[name="offerListingID"]')?.value
+      || form.querySelector('input[name="items[0.base][offerListingId]"]')?.value;
+    if (!oid) return null;
+
+    const merchantInput = form.querySelector('input#merchantID, input[name="merchantID"]')?.value || '';
+    const tabularMerchant = document.querySelector('#tabular-buybox [tabular-attribute-name="Vendido por"] .tabular-buybox-text, #merchant-info, #sellerProfileTriggerId');
+    const sellerLink = tabularMerchant?.querySelector?.('a[href*="seller="]') || (tabularMerchant?.matches?.('a[href*="seller="]') ? tabularMerchant : null);
+    const linkSellerId = sellerLink ? new URL(sellerLink.href, location.origin).searchParams.get('seller') : null;
+    const merchantText = normalized(tabularMerchant?.textContent);
+    if (sellerId === 'AMAZON_DIRECT') {
+      if (linkSellerId || (merchantInput && !/amazon/i.test(merchantInput) && merchantInput !== 'A1ZZFT5FULY4LN')) {
+        if (!/amazon\.com\.br/i.test(merchantText)) return null;
+      }
+      if (!/amazon\.com\.br/i.test(merchantText)) return null;
+    } else {
+      const actualId = linkSellerId || merchantInput;
+      const nameOk = !seller || merchantText.includes(normalized(seller));
+      if (actualId !== sellerId || !nameOk) return null;
+    }
+
+    const priceTexts = [
+      document.querySelector('#corePrice_feature_div .a-offscreen')?.textContent,
+      document.querySelector('#corePriceDisplay_desktop_feature_div .a-offscreen')?.textContent,
+      document.querySelector('#priceblock_ourprice, #priceblock_dealprice, .apexPriceToPay .a-offscreen')?.textContent,
+    ].filter(Boolean);
+    let matchedPrice = null;
+    for (const raw of priceTexts) {
+      const m = raw.match(/R\$\s*([\d.]+),(\d{2})/);
+      if (m) {
+        matchedPrice = Number(m[1].replaceAll('.', '')) * 100 + Number(m[2]);
+        break;
+      }
+    }
+    if (matchedPrice !== unitCents) return null;
+    const qtyOpts = [...form.querySelectorAll('select[name="quantity"] option')].map(o => Number(o.value)).filter(n => Number.isInteger(n) && n > 0);
+    if (qtyOpts.length && quantity > Math.max(...qtyOpts)) return null;
+    return input;
+  }, { selector: 'form#addToCart', ...item });
   const element = handle.asElement();
   if (!element) await handle.dispose();
   return element;
@@ -368,16 +421,34 @@ export async function runAmazonPurchase({
     // The cart was opened last. Puppeteer's physical clicks can stall on a background tab.
     await productPage.bringToFront();
     await go(productPage, amazonOrigin + '/dp/' + item.itemId, new RegExp('/dp/' + item.itemId + '(?:/|$)'));
-    await setStage('REVALIDATING', 'Localizando o botão Outros vendedores da Amazon.');
-    const aod = await wait(() => control(productPage, '#aod-ingress-link'), 'Outros vendedores indisponível para esta oferta.');
-    await setStage('REVALIDATING', 'Abrindo o painel Outros vendedores da Amazon.');
-    await click(aod);
-    await setStage('REVALIDATING', 'Conferindo a oferta no painel Outros vendedores da Amazon.');
-    const offer = await wait(() => readAcrossNavigation(productPage, () => {
+    await setStage('REVALIDATING', 'Localizando oferta na página do produto da Amazon.');
+    const entry = await wait(async () => {
       assertAmazonPage(productPage);
-      return findOffer(productPage, item);
-    }, { signal }), 'A oferta original da Amazon não foi confirmada ao vivo.');
-    const { oid, minQty } = await offer.evaluate(element => JSON.parse(element.closest('[data-aod-atc-action]').getAttribute('data-aod-atc-action')));
+      const aod = await control(productPage, '#aod-ingress-link');
+      if (aod) return { kind: 'aod', element: aod };
+      const buyBox = await readAcrossNavigation(productPage, () => findBuyBoxOffer(productPage, item), { signal });
+      if (buyBox) return { kind: 'buybox', element: buyBox };
+      return null;
+    }, 'Outros vendedores indisponível para esta oferta.');
+    let offer, oid, minQty = 1;
+    if (entry.kind === 'aod') {
+      await setStage('REVALIDATING', 'Abrindo o painel Outros vendedores da Amazon.');
+      await click(entry.element);
+      await setStage('REVALIDATING', 'Conferindo a oferta no painel Outros vendedores da Amazon.');
+      offer = await wait(() => readAcrossNavigation(productPage, () => {
+        assertAmazonPage(productPage);
+        return findOffer(productPage, item);
+      }, { signal }), 'A oferta original da Amazon não foi confirmada ao vivo.');
+      ({ oid, minQty } = await offer.evaluate(element => JSON.parse(element.closest('[data-aod-atc-action]').getAttribute('data-aod-atc-action'))));
+    } else {
+      offer = entry.element;
+      oid = await offer.evaluate(element => {
+        const form = element.closest('form#addToCart');
+        return form?.querySelector('input[name="offerListingID"]')?.value
+          || form?.querySelector('input[name="items[0.base][offerListingId]"]')?.value
+          || '';
+      });
+    }
     await setStage('CART', 'Adicionando a oferta da Amazon e conferindo o carrinho.');
     assertAmazonPage(productPage);
     await click(offer);

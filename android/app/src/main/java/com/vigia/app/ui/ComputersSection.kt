@@ -48,6 +48,9 @@ fun ComputersSection(
     onRefresh: () -> Unit,
     modifier: Modifier = Modifier,
     showHeader: Boolean = true,
+    isOffline: Boolean = false,
+    offlineReason: String? = null,
+    refreshing: Boolean = false,
 ) {
     val colors = VigiaThemeColors.current
     val onlineCount = pcs.count { it.online }
@@ -66,7 +69,7 @@ fun ComputersSection(
                     Icon(
                         imageVector = Icons.Default.Computer,
                         contentDescription = null,
-                        tint = colors.accent,
+                        tint = if (isOffline) colors.warning else colors.accent,
                         modifier = Modifier.size(20.dp),
                     )
                     Spacer(Modifier.width(8.dp))
@@ -78,23 +81,40 @@ fun ComputersSection(
                             color = colors.ink,
                         )
                         Text(
-                            text = when (onlineCount) {
-                                0 -> "Nenhum computador online no momento"
-                                1 -> "1 computador online"
+                            text = when {
+                                isOffline -> offlineReason ?: "Sem conexão com o servidor"
+                                onlineCount == 0 -> "Nenhum computador online no momento"
+                                onlineCount == 1 -> "1 computador online"
                                 else -> "$onlineCount computadores online"
                             },
                             style = MaterialTheme.typography.bodySmall,
-                            color = if (onlineCount > 0) colors.green else colors.muted,
+                            color = when {
+                                isOffline -> colors.warning
+                                onlineCount > 0 -> colors.green
+                                else -> colors.muted
+                            },
                         )
                     }
                 }
-                IconButton(onClick = onRefresh) {
-                    Icon(Icons.Default.Refresh, contentDescription = "Atualizar computadores", tint = colors.secondary)
+                IconButton(onClick = onRefresh, enabled = !refreshing) {
+                    Icon(
+                        Icons.Default.Refresh,
+                        contentDescription = "Atualizar computadores",
+                        tint = if (refreshing) colors.accent else colors.secondary,
+                    )
                 }
             }
         }
 
-        if (pcs.isEmpty()) {
+        if (isOffline && pcs.isEmpty()) {
+            VigiaCard(modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    text = "Sem conexão no momento. Conecte o celular à internet e toque em atualizar para consultar o status dos computadores.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.warning,
+                )
+            }
+        } else if (pcs.isEmpty()) {
             VigiaCard(modifier = Modifier.fillMaxWidth()) {
                 Text(
                     text = "Nenhum computador reportou status ainda. Abra o Vigia Desktop no seu PC para começar a monitorar.",

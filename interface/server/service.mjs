@@ -17,13 +17,15 @@ import { MonitorLog } from './monitor-log.mjs';
 import { MonitoringGate } from './monitoring-gate.mjs';
 
 import { isCaptchaError, openProductCaptcha } from './captcha-resolver.mjs';
+import { AmazonWarmSession } from './amazon-warm-session.mjs';
+import { runAmazonHybridPurchase } from './amazon-fast-purchase.mjs';
 
 
 const active=status=>['starting','running','reconnecting','stopping'].includes(status);
 
 export class MonitoringService {
 
-  constructor({registry,save,projectRoot,dataDirectory,adapters={amazon:startAmazon,ml:startML},loginOpener=openAccountLogin,captchaOpener=openProductCaptcha,captchaCooldownMs=60_000,notifier=notifySystem,purchaseRunner,onProductsDisarmed=null,onObservation=null,onAlertEvent=null,claimPurchase=null,completePurchaseClaim=null}) {
+  constructor({registry,save,projectRoot,dataDirectory,adapters={amazon:startAmazon,ml:startML},loginOpener=openAccountLogin,captchaOpener=openProductCaptcha,captchaCooldownMs=60_000,notifier=notifySystem,purchaseRunner,amazonRunner=runAmazonHybridPurchase,amazonWarmSession=null,onProductsDisarmed=null,onObservation=null,onAlertEvent=null,claimPurchase=null,completePurchaseClaim=null}) {
 
     Object.assign(this,{registry,save,projectRoot,dataDirectory,adapters,loginOpener,captchaOpener,captchaCooldownMs,notifier,onProductsDisarmed,onObservation,onAlertEvent});
     this.activeCaptcha=null;
@@ -47,7 +49,16 @@ export class MonitoringService {
     this.monitorGate=new MonitoringGate();this.log=new MonitorLog(dataDirectory);this.cycleProducts=new Map();this.configQueue=Promise.resolve();this.cycleSequence={amazon:0,ml:0};this.runId=randomUUID();registry.pendingProductEdits??={};
     this.recoveryLog=new MonitorLog(dataDirectory,'monitoring');
 
-    this.purchases=new PurchaseManager({registry,save,projectRoot,dataDirectory,runner:purchaseRunner,getSettings:()=>this.settings,getProducts:()=>registry.products,
+    this.amazonWarmSession=amazonWarmSession??new AmazonWarmSession({
+      projectRoot,dataDirectory,
+      getSettings:()=>this.settings,
+      getProducts:()=>registry.products,
+      isAmazonRunning:()=>active(this.shops.amazon?.status),
+      isPurchaseProfileOpen:()=>['amazon/purchase','ml/purchase'].some(key=>this.logins.has(key)||this.loginTasks.has(key)),
+      enabled:adapters.amazon===startAmazon,
+    });
+
+    this.purchases=new PurchaseManager({registry,save,projectRoot,dataDirectory,runner:purchaseRunner,amazonRunner,amazonWarmSession:this.amazonWarmSession,onCaptcha:prod=>this.handleCaptcha(prod),getSettings:()=>this.settings,getProducts:()=>registry.products,
 
       getExpectedStores:()=>['amazon','ml'].filter(store=>registry.products.some(p=>p.store===store)),isPurchaseProfileOpen:()=>['amazon/purchase','ml/purchase'].some(key=>this.logins.has(key)||this.loginTasks.has(key)),notify:notice=>this.notify(notice),onProductsDisarmed:ids=>this.onProductsDisarmed?.(ids),claimPurchase,completePurchaseClaim,pauseMonitoring:signal=>this.monitorGate.pause(signal)});
 
@@ -272,7 +283,7 @@ export class MonitoringService {
 
     applyObservation(product,qualified);
 
-    if(product.store==='ml'){const events=confirmML(product,qualified);if(events.length)for(const event of events)this.publish(event);else if(!qualified.error&&qualified.available===true&&qualified.eligible!==false){const ml=product.mlConfirmation;if(ml&&ml.count===1){const handler=this.recheckHandlers.get('ml');if(handler)handler(product);}}}
+    if(product.store==='ml'){const events=confirmML(product,qualified);if(events.length)for(const event of events)this.publish(event);}
 
     else {
 
@@ -288,16 +299,10 @@ export class MonitoringService {
         const signature=JSON.stringify(current);
         const prevConfirmed=typeof previous.confirmed==='boolean'?{available:previous.confirmed,withinTarget:false}:previous.confirmed;
 
-        previous.count=previous.pending===signature?previous.count+1:1;previous.pending=signature;
-
-        if(previous.count>=2){
-          const at=qualified.at??new Date().toISOString();
-          if(current.available&&!prevConfirmed?.available)this.publish({id:randomUUID(),productId:product.id,type:'DISPONIBILIDADE_CONFIRMADA',at});
-          if(current.withinTarget&&!prevConfirmed?.withinTarget)this.publish({id:randomUUID(),productId:product.id,type:'ALVO_ATINGIDO',at});
-          previous.confirmed=current;previous.count=2;
-        }
-
-        else if(previous.count===1&&current.available){const handler=this.recheckHandlers.get(product.store);if(handler)handler(product);}
+        const at=qualified.at??new Date().toISOString();
+        if(current.available&&!prevConfirmed?.available)this.publish({id:randomUUID(),productId:product.id,type:'DISPONIBILIDADE_CONFIRMADA',at});
+        if(current.withinTarget&&!prevConfirmed?.withinTarget)this.publish({id:randomUUID(),productId:product.id,type:'ALVO_ATINGIDO',at});
+        previous.confirmed=current;previous.pending=signature;previous.count=1;
 
       }
 
@@ -307,12 +312,15 @@ export class MonitoringService {
 
     if(!this.registry.availabilityHistory.some(row=>row.productId===id&&row.product.code===product.code)){
       const signature=JSON.stringify([product.code,product.sellerId??product.seller,product.store==='amazon'?this.settings.amazon:this.settings.ml]);
-      const previous=product.historyBaseline;
       const valid=!qualified.error&&qualified.available===true&&qualified.eligible!==false;
-      product.historyBaseline=valid?{signature,count:previous?.signature===signature?previous.count+1:1}:null;
-      if(product.historyBaseline?.count>=2)this.publish({id:randomUUID(),productId:id,type:'PRIMEIRA_OBSERVACAO_DISPONIVEL',at:qualified.at??new Date().toISOString()});
+      product.historyBaseline=valid?{signature,count:1}:null;
+      if(product.historyBaseline?.count>=1)this.publish({id:randomUUID(),productId:id,type:'PRIMEIRA_OBSERVACAO_DISPONIVEL',at:qualified.at??new Date().toISOString()});
     }
     const snapshot=this.cycleProducts.get(product.store)?.find(p=>p.id===id);if(snapshot)Object.assign(snapshot,structuredClone(product));
+
+    if(!qualified.error&&product.store==='amazon'&&product.auto&&this.settings.amazon?.purchase?.enabled&&!this.purchases.state().busy&&active(this.shops.amazon?.status)){
+      void this.purchases.triggerAmazonProduct(structuredClone(product)).catch(()=>{});
+    }
 
     if(product.store==='ml')void this.log.observation(product,qualified,{runId:this.runId,cycle:this.cycleSequence.ml}).catch(e=>{this.storageError=e.message;void this.stop();});
 
@@ -338,7 +346,10 @@ export class MonitoringService {
     this.purchases.resetCycles();this.runId=randomUUID();this.cycleSequence={amazon:0,ml:0};
     const intervalSeconds=this.getIntervalSeconds();
     const initialDelayMs=this.getInitialDelayMs(pcId);
-    const cacheReady=cleanupAllProfileCaches({projectRoot:this.projectRoot,dataDirectory:this.dataDirectory,force:true}).catch(()=>{});
+    const usesRealAdapter=this.adapters.amazon===startAmazon||this.adapters.ml===startML;
+    const cacheReady=usesRealAdapter
+      ?cleanupAllProfileCaches({projectRoot:this.projectRoot,dataDirectory:this.dataDirectory,force:true}).catch(()=>{})
+      :Promise.resolve();
 
     for(const store of ['amazon','ml']) {
 
@@ -350,7 +361,9 @@ export class MonitoringService {
 
       this.shops[store]={status:'starting',message:'Iniciando…'};
 
-      const promise=cacheReady.then(()=>this.adapters[store]({projectRoot:this.projectRoot,dataDirectory:this.dataDirectory,products:structuredClone(products),settings:structuredClone(this.settings),signal:controller.signal,
+      const promise=cacheReady.then(()=>{
+        if(controller.signal.aborted)return;
+        return this.adapters[store]({projectRoot:this.projectRoot,dataDirectory:this.dataDirectory,products:structuredClone(products),settings:structuredClone(this.settings),signal:controller.signal,
         intervalSeconds,
         getIntervalMs:()=>this.getIntervalSeconds()*1000,
         initialDelayMs,
@@ -380,7 +393,7 @@ export class MonitoringService {
           this.shops[store]={...this.shops[store],status,message};
         }}
 
-      })).catch(e=>{
+      });}).catch(e=>{
 
         if(!controller.signal.aborted){
 
@@ -406,6 +419,8 @@ export class MonitoringService {
 
     }
 
+    void this.amazonWarmSession?.sync?.().catch(()=>{});
+
   }
 
   async stop() {
@@ -417,7 +432,9 @@ export class MonitoringService {
 
     for(const [store,job] of jobs){this.shops[store]={status:'stopping',message:'Aguardando a consulta em andamento…'};job.controller.abort();}
 
-    await Promise.allSettled([...jobs.map(([,job])=>job.promise),captcha?.promise,this.purchases.stop()].filter(Boolean));await Promise.all([this.log.flush(),this.recoveryLog.flush()]);
+    await Promise.allSettled([...jobs.map(([,job])=>job.promise),captcha?.promise,this.purchases.stop()].filter(Boolean));
+    await this.amazonWarmSession?.close?.().catch(()=>{});
+    await Promise.all([this.log.flush(),this.recoveryLog.flush()]);
 
     await this.save(this.registry);
 
@@ -463,6 +480,8 @@ export class MonitoringService {
 
     if(this.logins.has(key)||this.loginTasks.has(key))throw new Error('A preparação deste perfil já está aberta.');
 
+    if(purpose==='purchase')await this.amazonWarmSession?.suspend?.().catch(()=>{});
+
     const task=this.loginOpener({projectRoot:this.projectRoot,dataDirectory:this.dataDirectory,store,purpose});
 
     this.loginTasks.set(key,task);
@@ -473,8 +492,11 @@ export class MonitoringService {
 
       this.logins.set(key,browser);
 
-      browser.once('disconnected',()=>{if(this.logins.get(key)===browser)this.logins.delete(key);});
+      browser.once('disconnected',()=>{if(this.logins.get(key)===browser)this.logins.delete(key);if(purpose==='purchase')void this.amazonWarmSession?.sync?.().catch(()=>{});});
 
+    } catch(error) {
+      if(purpose==='purchase')void this.amazonWarmSession?.sync?.().catch(()=>{});
+      throw error;
     } finally {this.loginTasks.delete(key);}
 
   }
@@ -488,6 +510,8 @@ export class MonitoringService {
     const browser=this.logins.get(key);
 
     if(browser){await browser.close();if(this.logins.get(key)===browser)this.logins.delete(key);}
+
+    if(purpose==='purchase')void this.amazonWarmSession?.sync?.().catch(()=>{});
 
   }
 

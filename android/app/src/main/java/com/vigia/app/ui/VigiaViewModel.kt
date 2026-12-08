@@ -1,6 +1,11 @@
 package com.vigia.app.ui
 
 import android.app.Application
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.os.SystemClock
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -24,6 +29,7 @@ import com.vigia.app.data.SsePcsUpdatedEvent
 import com.vigia.app.data.SseRuntimeUpdatedEvent
 import com.vigia.app.data.StoreDetector
 import com.vigia.app.data.UpdateManifest
+import com.vigia.app.data.UpdatePolicyUtils
 import com.vigia.app.data.UserProfile
 import com.vigia.app.data.VigiaApiClient
 import com.vigia.app.data.VigiaSettings
@@ -41,6 +47,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import java.io.File
+import java.io.IOException
 import java.util.UUID
 
 @Immutable
@@ -66,6 +73,9 @@ data class PendingNotificationTest(
 data class VigiaUiState(
     val initializing: Boolean = true,
     val loading: Boolean = false,
+    val refreshing: Boolean = false,
+    val isOffline: Boolean = false,
+    val offlineReason: String? = null,
     val vpsUrl: String = BuildConfig.DEFAULT_VPS_URL,
     val authenticated: Boolean = false,
     val paired: Boolean = false,
@@ -82,6 +92,7 @@ data class VigiaUiState(
     val availabilityHistory: List<AvailabilityHistoryEntry> = emptyList(),
     val incomingShareUrl: String? = null,
     val availableUpdate: UpdateManifest? = null,
+    val forceUpdateRequired: Boolean = false,
     val apkDownload: ApkDownloadProgress = ApkDownloadProgress(),
     val pendingNotificationTest: PendingNotificationTest? = null,
     val statusMessage: String? = null,
@@ -102,8 +113,80 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
     @Volatile
     private var appInForeground: Boolean = true
     private var sseConnectedOnce: Boolean = false
+    private var lastAutoUpdateCheckMs: Long = 0L
+    private val connectivityManager =
+        application.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    private var networkCallbackRegistered: Boolean = false
+
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            handleNetworkChanged()
+        }
+
+        override fun onLost(network: Network) {
+            handleNetworkChanged()
+        }
+
+        override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+            handleNetworkChanged()
+        }
+
+        override fun onUnavailable() {
+            handleNetworkChanged()
+        }
+    }
+
+    private fun hasActiveNetwork(): Boolean {
+        val cm = connectivityManager ?: return true
+        val active = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(active) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
+
+    private fun isNetworkFailure(e: Throwable): Boolean {
+        var cur: Throwable? = e
+        while (cur != null) {
+            if (cur is IOException) return true
+            cur = cur.cause
+        }
+        return false
+    }
+
+    private fun computeOfflineReason(): String =
+        if (!hasActiveNetwork()) "Celular sem acesso à internet" else "Sem conexão com o servidor"
+
+    private fun markOffline(reason: String = computeOfflineReason()) {
+        _uiState.update { it.copy(isOffline = true, offlineReason = reason) }
+    }
+
+    private fun markOnline() {
+        _uiState.update {
+            if (it.isOffline || it.offlineReason != null) it.copy(isOffline = false, offlineReason = null) else it
+        }
+    }
+
+    private fun handleNetworkChanged() {
+        val online = hasActiveNetwork()
+        if (!online) {
+            markOffline("Celular sem acesso à internet")
+            return
+        }
+        val wasOffline = _uiState.value.isOffline
+        if (wasOffline && appInForeground && sessionStore.sessionToken != null && sessionStore.paired) {
+            refreshAll(manual = false)
+            if (sseCall == null) startSse()
+        }
+    }
 
     init {
+        runCatching {
+            connectivityManager?.registerDefaultNetworkCallback(networkCallback)
+            networkCallbackRegistered = connectivityManager != null
+        }
+        if (!hasActiveNetwork()) {
+            _uiState.update { it.copy(isOffline = true, offlineReason = "Celular sem acesso à internet") }
+        }
         // Carrega o EncryptedSharedPreferences fora da Main Thread para abertura instantânea
         viewModelScope.launch(Dispatchers.IO) {
             sessionStore.ensureLoaded()
@@ -291,6 +374,8 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
                     it.copy(
                         initializing = false,
                         loading = false,
+                        isOffline = false,
+                        offlineReason = null,
                         authenticated = true,
                         paired = me.paired,
                         user = me.user,
@@ -301,6 +386,7 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
                     refreshAll()
                     startSse()
                 }
+                maybeCheckForApkUpdateAuto(force = true)
             } catch (e: ApiException) {
                 if (e.statusCode == 401) {
                     stopSse()
@@ -312,10 +398,20 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                 } else {
-                    _uiState.update { it.copy(initializing = false, loading = false, errorMessage = e.message) }
+                    _uiState.update { it.copy(initializing = false, loading = false, isOffline = false, offlineReason = null, errorMessage = e.message) }
                 }
             } catch (e: Exception) {
-                _uiState.update { it.copy(initializing = false, loading = false, errorMessage = e.message ?: "Servidor VPS inacessível.") }
+                val offline = isNetworkFailure(e) || !hasActiveNetwork()
+                val reason = if (offline) computeOfflineReason() else null
+                _uiState.update {
+                    it.copy(
+                        initializing = false,
+                        loading = false,
+                        isOffline = offline,
+                        offlineReason = reason,
+                        errorMessage = if (offline) reason else (e.message ?: "Servidor VPS inacessível."),
+                    )
+                }
             }
         }
     }
@@ -356,10 +452,26 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun refreshAll() {
+    fun refreshAll(manual: Boolean = false) {
         viewModelScope.launch {
             if (!sessionStore.paired) return@launch
+            if (manual && _uiState.value.refreshing) return@launch
+            val startedAt = SystemClock.elapsedRealtime()
+            if (manual) {
+                _uiState.update { it.copy(refreshing = true, errorMessage = null) }
+            }
             try {
+                if (!hasActiveNetwork()) {
+                    val reason = "Celular sem acesso à internet"
+                    _uiState.update {
+                        it.copy(
+                            isOffline = true,
+                            offlineReason = reason,
+                            errorMessage = if (manual) reason else it.errorMessage,
+                        )
+                    }
+                    return@launch
+                }
                 // Busca dados e runtime em paralelo
                 val userDataDeferred = async { api.getUserData() }
                 val runtimeDeferred = async { api.getRuntimeState() }
@@ -373,6 +485,8 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
                 )
                 _uiState.update {
                     it.copy(
+                        isOffline = false,
+                        offlineReason = null,
                         products = userData.products,
                         settings = syncedSettings,
                         dataVersion = userData.version,
@@ -397,10 +511,24 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
                 } else {
-                    _uiState.update { it.copy(errorMessage = e.message) }
+                    _uiState.update { it.copy(isOffline = false, offlineReason = null, errorMessage = e.message) }
                 }
             } catch (e: Exception) {
-                _uiState.update { it.copy(errorMessage = e.message ?: "Erro ao sincronizar dados.") }
+                val offline = isNetworkFailure(e) || !hasActiveNetwork()
+                val reason = if (offline) computeOfflineReason() else null
+                _uiState.update {
+                    it.copy(
+                        isOffline = offline,
+                        offlineReason = reason,
+                        errorMessage = if (offline) reason else (e.message ?: "Erro ao sincronizar dados."),
+                    )
+                }
+            } finally {
+                if (manual) {
+                    val elapsed = SystemClock.elapsedRealtime() - startedAt
+                    if (elapsed < 450L) delay(450L - elapsed)
+                    _uiState.update { it.copy(refreshing = false) }
+                }
             }
         }
     }
@@ -444,7 +572,15 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
             } catch (e: Exception) {
-                _uiState.update { it.copy(errorMessage = e.message ?: "Falha ao controlar monitoramento.") }
+                val offline = isNetworkFailure(e) || !hasActiveNetwork()
+                val reason = if (offline) computeOfflineReason() else null
+                _uiState.update {
+                    it.copy(
+                        isOffline = offline,
+                        offlineReason = reason ?: it.offlineReason,
+                        errorMessage = if (offline) reason else (e.message ?: "Falha ao controlar monitoramento."),
+                    )
+                }
             }
         }
     }
@@ -565,22 +701,40 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun checkForApkUpdate() {
+    private fun maybeCheckForApkUpdateAuto(force: Boolean = false) {
+        if (!hasActiveNetwork()) return
+        val now = SystemClock.elapsedRealtime()
+        if (!force && now - lastAutoUpdateCheckMs < 15 * 60_000L) return
+        lastAutoUpdateCheckMs = now
+        checkForApkUpdate(silent = true)
+    }
+
+    fun checkForApkUpdate(silent: Boolean = false) {
         viewModelScope.launch {
             try {
                 val manifest = api.getLatestAndroidUpdate()
-                if (manifest.available && manifest.version != null && SemverUtils.compareSemver(manifest.version, BuildConfig.VERSION_NAME) > 0) {
+                val eval = UpdatePolicyUtils.evaluate(BuildConfig.VERSION_NAME, manifest)
+                if (eval.hasUpdate) {
                     _uiState.update {
                         it.copy(
                             availableUpdate = manifest,
-                            statusMessage = "Nova versão ${manifest.version} disponível!",
+                            forceUpdateRequired = eval.forceRequired,
+                            statusMessage = if (!silent && !eval.forceRequired) "Nova versão ${manifest.version} disponível!" else it.statusMessage,
                         )
                     }
                 } else {
-                    _uiState.update { it.copy(availableUpdate = null, statusMessage = "Você já está na versão mais recente (${BuildConfig.VERSION_NAME}).") }
+                    _uiState.update {
+                        it.copy(
+                            availableUpdate = null,
+                            forceUpdateRequired = false,
+                            statusMessage = if (!silent) "Você já está na versão mais recente (${BuildConfig.VERSION_NAME})." else it.statusMessage,
+                        )
+                    }
                 }
             } catch (e: Exception) {
-                _uiState.update { it.copy(errorMessage = e.message ?: "Falha ao checar atualizações.") }
+                if (!silent) {
+                    _uiState.update { it.copy(errorMessage = e.message ?: "Falha ao checar atualizações.") }
+                }
             }
         }
     }
@@ -670,9 +824,12 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onAppForeground() {
         appInForeground = true
-        if (sessionStore.sessionToken != null && sessionStore.paired) {
-            refreshAll()
-            if (sseCall == null) startSse()
+        if (sessionStore.sessionToken != null) {
+            if (sessionStore.paired) {
+                refreshAll()
+                if (sseCall == null) startSse()
+            }
+            maybeCheckForApkUpdateAuto()
         }
     }
 
@@ -686,6 +843,7 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
         if (!appInForeground) return
         sseCall = api.openSseStream(
             onEvent = { eventName, rawData ->
+                markOnline()
                 // Aplica eventos frequentes direto em memória (zero round-trip HTTP extra!)
                 when (eventName) {
                     "connected" -> {
@@ -736,6 +894,9 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
             },
             onClosed = {
                 sseReconnectJob?.cancel()
+                if (!hasActiveNetwork()) {
+                    markOffline("Celular sem acesso à internet")
+                }
                 if (!appInForeground) return@openSseStream
                 sseReconnectJob = viewModelScope.launch {
                     delay(4_000)
@@ -791,6 +952,10 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         stopSse()
+        if (networkCallbackRegistered) {
+            runCatching { connectivityManager?.unregisterNetworkCallback(networkCallback) }
+            networkCallbackRegistered = false
+        }
         super.onCleared()
     }
 }

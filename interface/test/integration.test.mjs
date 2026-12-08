@@ -240,17 +240,15 @@ test('ML adapter interprets actual saved HTML without executing embedded scripts
   assert.ok(Date.parse(result.at));assert.ok(['unavailable','available','unknown','identity_mismatch','unknown_identity'].includes(result.observation));
 });
 
-test('ML alerts require consecutive valid readings and do not duplicate after restart',()=>{
+test('ML alerts confirm on first valid reading and do not duplicate after restart or transient errors',()=>{
   const p=productInput(item(1,'ml'));
   const observation={available:true,price:50,seller:'Vendedor 123',observation:'available'};
-  assert.equal(confirmML(p,observation).length,0);
+  assert.deepEqual(confirmML(p,observation).map(e=>e.type),['DISPONIBILIDADE_CONFIRMADA','ALVO_ATINGIDO']);
   assert.equal(confirmML(p,{error:'timeout'}).length,0);
   assert.equal(confirmML(p,observation).length,0);
-  assert.deepEqual(confirmML(p,observation).map(e=>e.type),['DISPONIBILIDADE_CONFIRMADA','ALVO_ATINGIDO']);
   const reloaded=JSON.parse(JSON.stringify(p));
   assert.equal(confirmML(reloaded,observation).length,0);
   assert.equal(confirmML(reloaded,{...observation,observation:'identity_mismatch'}).length,0);
-  assert.equal(confirmML(reloaded,observation).length,0);
   assert.equal(confirmML(reloaded,observation).length,0);
 });
 
@@ -469,9 +467,9 @@ test('editing product links preserves rules but clears data belonging to a diffe
 test('ML filtering prevents confirmed availability and target alerts',()=>{
   const product=productInput(item(1,'ml'));const rules=defaults();rules.ml.requireReputation=true;
   const result=qualifyObservation({available:true,price:50,reputationLevel:'4_light_green',observation:'available'},'ml',rules);
-  assert.equal(confirmML(product,result).length,0);assert.equal(confirmML(product,result).length,0);
+  assert.equal(confirmML(product,result).length,0);
   const green=qualifyObservation({...result,available:true,rawAvailable:true,reputationLevel:'5_green'},'ml',rules);
-  assert.equal(confirmML(product,green).length,0);assert.deepEqual(confirmML(product,green).map(e=>e.type),['DISPONIBILIDADE_CONFIRMADA','ALVO_ATINGIDO']);
+  assert.deepEqual(confirmML(product,green).map(e=>e.type),['DISPONIBILIDADE_CONFIRMADA','ALVO_ATINGIDO']);
 });
 
 test('ML supports green alone, MercadoLider alone, both criteria, or either criterion',()=>{
@@ -524,7 +522,7 @@ test('seller labels from a different seller or offer are ignored',()=>{
 
 test('switching the seller display from ID to a name does not generate duplicate ML alerts',()=>{
   const p=productInput(item(1,'ml'));const base={available:true,price:50,observation:'available',seller:'Vendedor 123'};
-  confirmML(p,base);assert.equal(confirmML(p,base).length,2);
+  assert.equal(confirmML(p,base).length,2);
   const renamed={...base,seller:'Actual store',sellerId:'123'};
   assert.equal(confirmML(p,renamed).length,0);assert.equal(confirmML(p,{...renamed,seller:'New display name'}).length,0);
 });

@@ -278,9 +278,9 @@ test('availability alerts notify the operating system once per confirmed transit
   const p={...product(1),store:'amazon',alert:true};const registry={products:[p]};const notices=[];
   const service=new MonitoringService({registry,save:async()=>{},projectRoot,dataDirectory:'test',notifier:async n=>notices.push(n)});
   const observed={available:true,price:90,seller:'Amazon.com.br'};
-  service.observe(p.id,observed);assert.equal(notices.length,0);service.observe(p.id,observed);await service.notificationQueue;assert.equal(notices.length,1);
-  service.observe(p.id,observed);service.observe(p.id,{error:'timeout'});service.observe(p.id,observed);service.observe(p.id,observed);await service.notificationQueue;assert.equal(notices.length,1);
-  service.observe(p.id,{available:false});service.observe(p.id,{available:false});service.observe(p.id,observed);service.observe(p.id,observed);await service.notificationQueue;assert.equal(notices.length,2);
+  service.observe(p.id,observed);await service.notificationQueue;assert.equal(notices.length,1);
+  service.observe(p.id,observed);service.observe(p.id,{error:'timeout'});service.observe(p.id,observed);await service.notificationQueue;assert.equal(notices.length,1);
+  service.observe(p.id,{available:false});service.observe(p.id,observed);await service.notificationQueue;assert.equal(notices.length,2);
   assert.equal(registry.notificationOutbox[0].status,'SENT');await service.close();
 });
 test('native notification payload uses direct Electron arguments without shell interpolation',async()=>{
