@@ -61,7 +61,7 @@ async function navegarML(page,url,signal) {
             return {kind:state.loaded&&sameMlDestination(current,url)&&lastResponse?.url().split('#')[0]===current.split('#')[0]?'READY':'LOADING'};
         },{signal});
         if(result.kind==='CAPTCHA')throw new Error('CAPTCHA no Mercado Livre. Resolva a verificação no perfil de monitoramento.');
-        if(result.kind==='WALL_TIMEOUT')throw new Error('O Mercado Livre não retornou ao endereço esperado após 15 segundos de verificação.');
+        if(result.kind==='WALL_TIMEOUT')throw Object.assign(new Error('O Mercado Livre não retornou ao endereço esperado após 15 segundos de verificação.'),{code:'WALL_TIMEOUT'});
         return lastResponse.status();
     } finally {page.off('response',track);}
 }

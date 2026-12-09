@@ -71,10 +71,18 @@ export async function checkMonitorAccount({ store, purpose, browser, projectRoot
         await clearPageHttpCache(page);
         return;
       }
+      if (state.kind === 'WALL_TIMEOUT') {
+        throw Object.assign(
+          new Error('O Mercado Livre não retornou ao endereço esperado após 15 segundos de verificação.'),
+          { code: 'WALL_TIMEOUT' }
+        );
+      }
     } else if (response?.status() === 200 && profileIsAuthenticated(store, parseUrl(page.url()), await page.content(), load)) {
       signal.throwIfAborted();
       await clearPageHttpCache(page);
       return;
+    } else if ([408, 500, 502, 504].includes(response?.status?.())) {
+      throw Object.assign(new Error(`${marketplace}: HTTP ${response.status()}`), { status: response.status() });
     }
     throw new Error('Sessão não confirmada.');
   } catch (caught) {

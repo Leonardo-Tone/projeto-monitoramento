@@ -78,6 +78,35 @@ test('session preflight preserves transient network/timeout errors instead of wr
   }
 });
 
+test('session preflight treats transient HTTP 5xx/408 statuses as retryable instead of SESSION_REQUIRED', async () => {
+  for (const status of [408, 500, 502, 504]) {
+    let closed = 0;
+    await assert.rejects(
+      checkMonitorAccount({
+        store: 'amazon',
+        purpose: 'monitor',
+        projectRoot,
+        signal: new AbortController().signal,
+        browser: {
+          newPage: async () => ({
+            goto: async () => ({ status: () => status }),
+            url: () => 'https://www.amazon.com.br/gp/css/homepage.html',
+            content: async () => '<html><body>Service error</body></html>',
+            close: async () => { closed++; },
+          }),
+        },
+      }),
+      err => {
+        assert.equal(err.status, status);
+        assert.equal(monitorFailure(err).retryable, true);
+        assert.notEqual(err.code, 'SESSION_REQUIRED');
+        return true;
+      }
+    );
+    assert.equal(closed, 1);
+  }
+});
+
 test('Amazon history matches the order ID from checkout, even if another order has the same product', () => {
   const store = 'amazon';
   const url = 'https://www.amazon.com.br/your-orders/orders';

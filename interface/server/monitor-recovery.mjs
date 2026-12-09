@@ -3,7 +3,8 @@ export function monitorFailure(error) {
   const status = error?.status ?? (Number(/\bHTTP (\d{3})\b/i.exec(message)?.[1]) || null);
   const networkCode = error?.networkCode ?? /\b(?:net::)?(ERR_[A-Z_]+|ECONNRESET|ETIMEDOUT|EAI_AGAIN|ENOTFOUND)\b/i.exec(message)?.[1] ?? null;
   let kind = 'READ_ERROR';
-  if (error?.blocking || [401, 403, 429, 503].includes(status) ||
+  if (error?.code === 'WALL_TIMEOUT' || /não retornou ao endereço esperado após \d+ segundos de verificação/i.test(message)) kind = 'REQUEST_TIMEOUT';
+  else if (error?.blocking || [401, 403, 429, 503].includes(status) ||
       /captcha|login|verificaç[ãa]o|desafio|origem .*divergente/i.test(message)) kind = 'ACCESS';
   else if (error?.code === 'BROWSER_DISCONNECTED' || /target closed|session closed|connection closed|browser disconnected|session with given id not found|target with given id not found/i.test(message)) kind = 'BROWSER_DISCONNECTED';
   else if (/Runtime\.callFunctionOn timed out|Protocol error.*timed out|protocolTimeout/i.test(message)) kind = 'CHROME_TIMEOUT';
@@ -128,15 +129,36 @@ export function createMonitorRecovery({
 
   return {
     async start() {
-      try {
-        browser = await open(false);
-      } catch (caught) {
+      for (let attempt = 1; ; attempt++) {
         signal.throwIfAborted();
-        const failure = monitorFailure(caught);
-        if (!failure.retryable) throw caught;
-        onStatus('reconnecting', 'Reconectando: reiniciando o Chrome compartilhado.');
-        report('RESTART_BROWSER', failure);
-        await replaceBrowser();
+        try {
+          browser = await open(false);
+          if (attempt > 1) report('RECOVERED');
+          return;
+        } catch (caught) {
+          signal.throwIfAborted();
+          const failure = monitorFailure(caught);
+          if (failure.retryable) {
+            onStatus('reconnecting', 'Reconectando: reiniciando o Chrome compartilhado.');
+            report('RESTART_BROWSER', failure);
+            try {
+              await replaceBrowser();
+            } catch (recoveryError) {
+              signal.throwIfAborted();
+              report('STARTUP_FAILED', monitorFailure(recoveryError));
+              throw recoveryError;
+            }
+            return;
+          }
+          if (caught?.code === 'SESSION_REQUIRED' && attempt < maxRecoveryAttempts) {
+            onStatus('starting', `Confirmando sessão novamente (tentativa ${attempt + 1}/${maxRecoveryAttempts})…`);
+            report('STARTUP_SESSION_RETRY', failure);
+            await waitAbortable(restartDelayMs * attempt, signal);
+            continue;
+          }
+          report('STARTUP_FAILED', failure);
+          throw caught;
+        }
       }
     },
     async close() { await browser?.close?.(); },

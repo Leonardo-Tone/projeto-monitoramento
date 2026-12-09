@@ -283,3 +283,75 @@ test('summarizeCycleOutcome keeps healthy auto-purchase products eligible when a
   ]);
   assert.deepEqual(blocked, { ids: ['p-ok'], ok: false });
 });
+
+test('monitorFailure classifies ML browser wall timeout as retryable REQUEST_TIMEOUT while keeping visible CAPTCHA as ACCESS', () => {
+  const wallTimeout = monitorFailure(Object.assign(
+    new Error('O Mercado Livre não retornou ao endereço esperado após 15 segundos de verificação.'),
+    { code: 'WALL_TIMEOUT' }
+  ));
+  assert.equal(wallTimeout.kind, 'REQUEST_TIMEOUT');
+  assert.equal(wallTimeout.retryable, true);
+
+  const wallTimeoutByMessage = monitorFailure(new Error('O Mercado Livre não retornou ao endereço esperado após 15 segundos de verificação.'));
+  assert.equal(wallTimeoutByMessage.kind, 'REQUEST_TIMEOUT');
+  assert.equal(wallTimeoutByMessage.retryable, true);
+
+  const captcha = monitorFailure(new Error('CAPTCHA no Mercado Livre. Resolva a verificação no perfil de monitoramento.'));
+  assert.equal(captcha.kind, 'ACCESS');
+  assert.equal(captcha.retryable, false);
+});
+
+test('start() retries transient SESSION_REQUIRED failures and logs recovery or final failure', async () => {
+  const events = [];
+  const statuses = [];
+  let opens = 0;
+  const sessionErr = () => Object.assign(
+    new Error('Amazon: não foi possível confirmar a sessão do perfil Monitoramento.'),
+    { code: 'SESSION_REQUIRED' }
+  );
+
+  // Recovers on the 3rd attempt
+  const recovering = createMonitorRecovery({
+    store: 'amazon',
+    signal: new AbortController().signal,
+    async open(reconnecting) {
+      assert.equal(reconnecting, false);
+      opens++;
+      if (opens < 3) throw sessionErr();
+      return { isCurrent: () => true, clearFailure() {}, async close() {} };
+    },
+    clearPages() {},
+    onStatus: (status, message) => statuses.push([status, message]),
+    onDiagnostic: e => events.push(e.action),
+    retryDelayMs: 0,
+    restartDelayMs: 0,
+    maxRecoveryAttempts: 3,
+  });
+  await recovering.start();
+  assert.equal(opens, 3);
+  assert.deepEqual(events, ['STARTUP_SESSION_RETRY', 'STARTUP_SESSION_RETRY', 'RECOVERED']);
+  assert.equal(statuses.length, 2);
+  assert.match(statuses[0][1], /tentativa 2\/3/);
+  assert.match(statuses[1][1], /tentativa 3\/3/);
+
+  // Exhausts all 3 attempts and emits STARTUP_FAILED
+  const failEvents = [];
+  let failOpens = 0;
+  const failing = createMonitorRecovery({
+    store: 'ml',
+    signal: new AbortController().signal,
+    async open() {
+      failOpens++;
+      throw sessionErr();
+    },
+    clearPages() {},
+    onStatus() {},
+    onDiagnostic: e => failEvents.push(e.action),
+    retryDelayMs: 0,
+    restartDelayMs: 0,
+    maxRecoveryAttempts: 3,
+  });
+  await assert.rejects(() => failing.start(), err => err.code === 'SESSION_REQUIRED');
+  assert.equal(failOpens, 3);
+  assert.deepEqual(failEvents, ['STARTUP_SESSION_RETRY', 'STARTUP_SESSION_RETRY', 'STARTUP_FAILED']);
+});
