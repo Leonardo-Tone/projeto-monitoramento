@@ -103,11 +103,16 @@ async function currentHtml(page) {
   return Promise.race([readPurchaseHtml(page).catch(() => null), expired]);
 }
 
-export async function saveAmazonFailureHtml({ dataDirectory, projectRoot, page, popup, snapshots, checkpoint, paymentState, paymentTrace }) {
+export async function saveAmazonFailureHtml({ dataDirectory, projectRoot, page, popup, snapshots, checkpoint, paymentState, paymentTrace, preferSnapshot = false }) {
   if (!dataDirectory || !page || process.env.VIGIA_AMAZON_DIAGNOSTICS === '0') return null;
   const captures = await Promise.all([page, popup].filter(Boolean).map(async tab => {
+    const saved = snapshots?.get(tab);
+    if (preferSnapshot && saved?.html) {
+      const source = saved.status ? `Última resposta HTTP da Amazon (HTTP ${saved.status})` : 'Última resposta HTTP da Amazon';
+      return { route: routeOf(saved.url ?? tab.url()), source, html: saved.html };
+    }
     const live = await currentHtml(tab);
-    const snapshot = live ? { html: live, url: tab.url() } : snapshots.get(tab);
+    const snapshot = live ? { html: live, url: tab.url() } : saved;
     const source = live ? (paymentTrace?.reviewValidated ? 'Página da revisão validada' : 'Página no momento da falha') : 'Última leitura bem-sucedida';
     return { route: routeOf(snapshot?.url ?? tab.url()), source, html: snapshot?.html };
   }));

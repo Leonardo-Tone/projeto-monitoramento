@@ -5,6 +5,7 @@ import { installAmazonPixCopy } from './amazon-pix-copy.mjs';
 
 const DEFAULT_FALLBACK_ASIN = 'B0CMCQ6WMC';
 const DEFAULT_CLEANUP_DELAY_MS = 180_000;
+const DEFAULT_CSRF_TTL_MS = 25 * 60_000;
 
 /**
  * Maintains a pre-warmed headless `purchase` profile context for Amazon,
@@ -22,6 +23,7 @@ export class AmazonWarmSession {
     launcher = launchProfile,
     enabled = true,
     cartCleanupDelayMs = DEFAULT_CLEANUP_DELAY_MS,
+    csrfTtlMs = DEFAULT_CSRF_TTL_MS,
   }) {
     Object.assign(this, {
       projectRoot,
@@ -33,10 +35,11 @@ export class AmazonWarmSession {
       launcher,
       enabled,
       cartCleanupDelayMs,
+      csrfTtlMs,
     });
     this.browser = null;
     this.page = null;
-    this.csrfCache = { token: null, sessionId: '' };
+    this.csrfCache = { token: null, sessionId: '', fetchedAt: 0 };
     this.dirtyAsins = new Set();
     this.cleanupTimer = null;
     this.opQueue = Promise.resolve();
@@ -133,7 +136,8 @@ export class AmazonWarmSession {
   async fetchCsrfTokenOnPage(page, { force = false, signal, fallbackAsin = DEFAULT_FALLBACK_ASIN } = {}) {
     signal?.throwIfAborted();
     const sid = await this.readSessionId(page);
-    if (!force && this.csrfCache.token && this.csrfCache.sessionId === sid) {
+    const fresh = this.csrfCache.token && this.csrfCache.sessionId === sid && (Date.now() - this.csrfCache.fetchedAt) < this.csrfTtlMs;
+    if (!force && fresh) {
       return this.csrfCache.token;
     }
     if (this.csrfPromise && !force) return this.csrfPromise;
@@ -176,11 +180,11 @@ export class AmazonWarmSession {
 
   setCsrfToken(token, sessionId = '') {
     if (!token) return;
-    this.csrfCache = { token: String(token), sessionId: String(sessionId ?? '') };
+    this.csrfCache = { token: String(token), sessionId: String(sessionId ?? ''), fetchedAt: Date.now() };
   }
 
   dropCsrfToken() {
-    this.csrfCache = { token: null, sessionId: '' };
+    this.csrfCache = { token: null, sessionId: '', fetchedAt: 0 };
   }
 
   clearCleanupTimer() {

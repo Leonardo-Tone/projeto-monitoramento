@@ -144,6 +144,13 @@ export class PurchaseManager {
           const maxAttempts=Math.max(1,Number(this.amazonAttackMaxAttempts)||AMAZON_ATTACK_MAX_ATTEMPTS);
           for(let attempt=1;attempt<=maxAttempts;attempt++){
             this.controller.signal.throwIfAborted();
+            if(attempt>1&&order.items[0]){
+              const liveProduct=(this.getProducts?.()??[]).find(p=>p.id===order.items[0].productId);
+              const freshOffer=(liveProduct?.amazonOffers??[]).find(o=>o.sellerId===order.items[0].sellerId&&o.precoNormalCentavos===order.items[0].unitCents&&o.offerId);
+              if(freshOffer?.offerId&&freshOffer.offerId!==order.items[0].offerId){
+                order.items[0].offerId=freshOffer.offerId;
+              }
+            }
             try{
               result=await this.amazonRunner({
                 order:structuredClone(order),settings,projectRoot:this.projectRoot,dataDirectory:this.dataDirectory,
@@ -163,7 +170,7 @@ export class PurchaseManager {
               }
               order.human=null;
               order.status='CANCELLED';
-              order.failure={step:String(attemptError.purchaseStep??order.message).slice(0,250),name:String(attemptError.name??'Error'),detail:String(attemptError.message).slice(0,500),at:new Date().toISOString()};
+              order.failure={step:String(attemptError.purchaseStep??order.message).slice(0,250),name:String(attemptError.name??'Error'),detail:String(attemptError.message).slice(0,500),at:new Date().toISOString(),...(attemptError.diagnosticFile?{diagnosticFile:attemptError.diagnosticFile}:{})};
               order.message=`Janela de ataque encerrada após ${maxAttempts} tentativas sem estoque disponível. Compra automática permanece ativa.`;
               order.updatedAt=new Date().toISOString();
               await this.save(this.registry);

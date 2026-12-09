@@ -3,13 +3,14 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   runAmazonHybridPurchase,
   AmazonTransientPurchaseError,
 } from '../server/amazon-fast-purchase.mjs';
+import { saveAmazonFailureHtml } from '../server/amazon-diagnostics.mjs';
 import { AmazonWarmSession } from '../server/amazon-warm-session.mjs';
 import {
   PurchaseManager,
@@ -611,4 +612,324 @@ test('AmazonWarmSession suspends cleanly on manual purchase login, rewarms on cl
     await warm.close();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('hotBuyNow preserves raw AOD offerId (matching browser form submit) and refreshes stale CSRF on HTTP 200 via PDP', async () => {
+  const settings = defaults();
+  settings.amazon.purchase.enabled = true;
+  settings.amazon.purchase.paymentMethod = 'pix';
+
+  const warmSession = makeMockWarmSession({ initialToken: 'stale-8h-csrf' });
+  const aodItem = { ...item, offerId: 'nBEL%2F6cYg7%2Byg9%3D%3D' };
+  let buyNowCalls = 0;
+
+  const httpClient = async ({ url, body }) => {
+    if (url === '/checkout/entry/buynow') {
+      buyNowCalls++;
+      const parsed = new URLSearchParams(String(body ?? ''));
+      assert.equal(parsed.get('offerListingID'), 'nBEL%2F6cYg7%2Byg9%3D%3D');
+      assert.equal(parsed.get('items[0.base][offerListingId]'), 'nBEL%2F6cYg7%2Byg9%3D%3D');
+      if (buyNowCalls === 1) {
+        assert.equal(parsed.get('anti-csrftoken-a2z'), 'stale-8h-csrf');
+        return { status: 200, url: 'https://www.amazon.com.br/checkout/entry/buynow', html: '<div>sem estoque</div>' };
+      }
+      assert.equal(parsed.get('anti-csrftoken-a2z'), 'fresh-pdp-csrf');
+      return {
+        status: 200,
+        url: 'https://www.amazon.com.br/checkout/p/p-701-1234567-1234567/spc',
+        html: buildSpcHtml({ paymentText: 'Pagando com Pix', totalText: 'R$ 142,49', pixDiscount: true }),
+      };
+    }
+    if (url.startsWith(`/dp/${item.itemId}`)) {
+      // Simula PDP sem formulário BuyBox (oferta apenas no AOD), mas devolvendo token CSRF novo
+      return {
+        status: 200,
+        url: `https://www.amazon.com.br/dp/${item.itemId}`,
+        html: '<meta name="anti-csrftoken-a2z" content="fresh-pdp-csrf"><div>Ver todas as opções de compra</div>',
+      };
+    }
+    throw new Error(`URL inesperada: ${url}`);
+  };
+
+  const result = await runAmazonHybridPurchase({
+    order: { id: 'o-encoded', store: 'amazon', payment: 'pix', items: [aodItem] },
+    settings,
+    projectRoot,
+    signal: new AbortController().signal,
+    stage: async () => {},
+    warmSession,
+    httpClient,
+    reviewOnly: true,
+    hotHammer: 1,
+    hotGapMs: 0,
+  });
+
+  assert.equal(buyNowCalls, 2);
+  assert.equal(result.reviewOnly, true);
+});
+
+test('hotBuyNow falls back to PDP form when item.offerId fails with HTTP 200', async () => {
+  const settings = defaults();
+  settings.amazon.purchase.enabled = true;
+  settings.amazon.purchase.paymentMethod = 'pix';
+
+  const warmSession = makeMockWarmSession({ initialToken: 'csrf-cached-1' });
+  let buyNowCalls = 0;
+
+  const httpClient = async ({ url, body }) => {
+    if (url === '/checkout/entry/buynow') {
+      buyNowCalls++;
+      const parsed = new URLSearchParams(body);
+      if (buyNowCalls === 1) {
+        assert.equal(parsed.get('offerListingID'), 'offer/fast/1');
+        return { status: 200, url: 'https://www.amazon.com.br/checkout/entry/buynow', html: '<div id="out-of-stock">Indisponível</div>' };
+      }
+      assert.equal(parsed.get('offerListingID'), 'offer/pdp/fresh');
+      return {
+        status: 200,
+        url: 'https://www.amazon.com.br/checkout/p/p-701-1234567-1234567/spc',
+        html: buildSpcHtml({ paymentText: 'Pagando com Pix', totalText: 'R$ 142,49', pixDiscount: true }),
+      };
+    }
+    if (url.startsWith(`/dp/${item.itemId}`)) {
+      return {
+        status: 200,
+        url: `https://www.amazon.com.br/dp/${item.itemId}`,
+        html: `
+          <meta name="anti-csrftoken-a2z" content="csrf-cached-1">
+          <div id="merchant-info">Vendido por Amazon.com.br</div>
+          <form id="addToCart">
+            <input name="offerListingID" value="offer/pdp/fresh">
+            <input type="submit" name="submit.buy-now" id="buy-now-button">
+          </form>
+        `,
+      };
+    }
+    throw new Error(`URL inesperada: ${url}`);
+  };
+
+  const result = await runAmazonHybridPurchase({
+    order: { id: 'o-pdp-fallback', store: 'amazon', payment: 'pix', items: [item] },
+    settings,
+    projectRoot,
+    signal: new AbortController().signal,
+    stage: async () => {},
+    warmSession,
+    httpClient,
+    reviewOnly: true,
+    hotHammer: 1,
+    hotGapMs: 0,
+  });
+
+  assert.equal(buyNowCalls, 2);
+  assert.equal(result.reviewOnly, true);
+});
+
+test('hotBuyNow ignores PDP BuyBox from third-party seller and throws transient OUT_OF_STOCK', async () => {
+  const settings = defaults();
+  settings.amazon.purchase.enabled = true;
+  settings.amazon.purchase.paymentMethod = 'pix';
+
+  const warmSession = makeMockWarmSession();
+  let buyNowCalls = 0;
+
+  const httpClient = async ({ url, body }) => {
+    if (url === '/checkout/entry/buynow') {
+      buyNowCalls++;
+      const parsed = new URLSearchParams(String(body ?? ''));
+      assert.equal(parsed.get('offerListingID'), 'offer/fast/1');
+      assert.notEqual(parsed.get('offerListingID'), 'offer-terceiro-1');
+      return { status: 200, url: 'https://www.amazon.com.br/checkout/entry/buynow', html: '<div>sem estoque</div>' };
+    }
+    if (url.startsWith(`/dp/${item.itemId}`)) {
+      return {
+        status: 200,
+        url: `https://www.amazon.com.br/dp/${item.itemId}`,
+        html: `
+          <meta name="anti-csrftoken-a2z" content="fresh-pdp-csrf">
+          <div id="merchant-info">Vendido por <a href="/sp?seller=A3TERCEIRO">Loja Terceira</a></div>
+          <form id="addToCart">
+            <input name="offerListingID" value="offer-terceiro-1">
+            <input type="submit" name="submit.buy-now" id="buy-now-button">
+          </form>
+        `,
+      };
+    }
+    throw new Error(`URL inesperada: ${url}`);
+  };
+
+  await assert.rejects(
+    () => runAmazonHybridPurchase({
+      order: { id: 'o-third-party', store: 'amazon', payment: 'pix', items: [item] },
+      settings,
+      projectRoot,
+      signal: new AbortController().signal,
+      stage: async () => {},
+      warmSession,
+      httpClient,
+      hotHammer: 1,
+      hotGapMs: 0,
+    }),
+    err => err instanceof AmazonTransientPurchaseError && err.code === 'OUT_OF_STOCK'
+  );
+  assert.equal(buyNowCalls, 2);
+});
+
+test('saveAmazonFailureHtml uses HTTP snapshot instead of home tab DOM when preferSnapshot is true', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'vigia-diag-'));
+  try {
+    let cdpCalled = false;
+    const mockPage = {
+      url: () => 'https://www.amazon.com.br/',
+      target: () => ({
+        async createCDPSession() {
+          cdpCalled = true;
+          return {
+            async send(cmd) {
+              if (cmd === 'DOM.getDocument') return { root: { nodeId: 1 } };
+              return { outerHTML: '<body><div id="gwm-Deck">home</div></body>' };
+            },
+            async detach() {},
+          };
+        },
+      }),
+    };
+    const snapshots = new Map([
+      [mockPage, {
+        html: '<body><div id="buynow-out-of-stock">Sem estoque</div></body>',
+        url: 'https://www.amazon.com.br/checkout/entry/buynow',
+        status: 200,
+      }],
+    ]);
+    const relativePath = await saveAmazonFailureHtml({
+      dataDirectory: dir,
+      projectRoot,
+      page: mockPage,
+      popup: null,
+      snapshots,
+      checkpoint: 'Abrindo checkout rápido da Amazon.',
+      preferSnapshot: true,
+    });
+    assert.ok(relativePath);
+    assert.equal(cdpCalled, false);
+    const saved = await readFile(join(dir, relativePath), 'utf8');
+    assert.match(saved, /\/checkout\/entry/);
+    assert.match(saved, /HTTP 200/);
+    assert.match(saved, /buynow-out-of-stock/);
+    assert.ok(!saved.includes('gwm-Deck'));
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('AmazonWarmSession expires cached CSRF token after csrfTtlMs and refreshes via PDP', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'vigia-csrf-ttl-'));
+  let csrfFetchCount = 0;
+  const fakePage = {
+    url: () => 'https://www.amazon.com.br/',
+    isClosed: () => false,
+    async evaluateOnNewDocument() {},
+    async goto() { return { status: () => 200 }; },
+    async content() { return '<html><title>Amazon.com.br</title></html>'; },
+    async close() {},
+    async evaluate(fn, arg) {
+      if (!arg) return 'sid-ttl';
+      if (arg.url?.startsWith('/dp/')) {
+        csrfFetchCount++;
+        return {
+          status: 200,
+          url: 'https://www.amazon.com.br/dp/B0H3QKR97T',
+          html: `<meta name="anti-csrftoken-a2z" content="csrf-gen-${csrfFetchCount}">`,
+        };
+      }
+      return null;
+    },
+  };
+  const warm = new AmazonWarmSession({
+    projectRoot,
+    dataDirectory: dir,
+    getSettings: () => ({ amazon: { purchase: { enabled: true } } }),
+    getProducts: () => [{ store: 'amazon', code: item.itemId, auto: true }],
+    isAmazonRunning: () => true,
+    isPurchaseProfileOpen: () => false,
+    csrfTtlMs: 25,
+    launcher: async () => {
+      const browser = new EventEmitter();
+      browser.newPage = async () => fakePage;
+      browser.close = async () => { browser.emit('disconnected'); };
+      return { browser };
+    },
+  });
+  try {
+    const handle = await warm.acquirePage();
+    assert.equal(await handle.getCsrfToken(), 'csrf-gen-1');
+    assert.equal(await handle.getCsrfToken(), 'csrf-gen-1');
+    assert.equal(csrfFetchCount, 1);
+    await new Promise(r => setTimeout(r, 40));
+    assert.equal(await handle.getCsrfToken(), 'csrf-gen-2');
+    assert.equal(csrfFetchCount, 2);
+  } finally {
+    await warm.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('PurchaseManager refreshes item offerId from live products between Amazon retry attempts', async () => {
+  const settings = defaults();
+  settings.amazon.purchase.enabled = true;
+  settings.amazon.purchase.paymentMethod = 'pix';
+
+  const prod = {
+    id: 'amz-refresh-1',
+    store: 'amazon',
+    code: item.itemId,
+    url: `https://www.amazon.com.br/dp/${item.itemId}`,
+    name: item.name,
+    auto: true,
+    target: 150,
+    quantity: 1,
+    available: true,
+    eligible: true,
+    lastCheckedAt: new Date().toISOString(),
+    amazonOffers: [{
+      offerId: 'oid-1',
+      sellerId: 'AMAZON_DIRECT',
+      vendedor: 'Amazon.com.br',
+      enviadoPor: 'Amazon.com.br',
+      categoria: 'AMAZON_DIRETA',
+      precoNormalCentavos: 14999,
+      minQty: 1,
+      maxQty: 1,
+    }],
+  };
+  const registry = { schemaVersion: 1, products: [prod], purchaseOrders: [] };
+  const seenOfferIds = [];
+  const manager = new PurchaseManager({
+    registry,
+    save: async () => {},
+    projectRoot,
+    dataDirectory: 'test',
+    getSettings: () => settings,
+    getProducts: () => registry.products,
+    getExpectedStores: () => ['amazon'],
+    isPurchaseProfileOpen: () => false,
+    notify: async () => {},
+    amazonAttackMaxAttempts: 3,
+    sleep: async () => {},
+    amazonRunner: async ({ order, stage }) => {
+      seenOfferIds.push(order.items[0].offerId);
+      if (seenOfferIds.length === 1) {
+        prod.amazonOffers[0].offerId = 'oid-2';
+        throw new AmazonTransientPurchaseError('OUT_OF_STOCK', 'sem estoque');
+      }
+      await stage('FINALIZING', 'Finalizando');
+      return { payment: 'pix', paid: false, code: validPixCode, items: order.items, totalCents: 14249 };
+    },
+  });
+  manager.resetCycles();
+  await manager.triggerAmazonProduct(prod);
+  await manager.task;
+
+  assert.deepEqual(seenOfferIds, ['oid-1', 'oid-2']);
+  assert.equal(registry.purchaseOrders[0].status, 'PIX_PENDING');
 });

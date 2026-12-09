@@ -198,9 +198,42 @@ function buildHotBuyNowParams({ asin, qty, csrf, offerId, sessionId }) {
   return p;
 }
 
+function pdpSellerMatches($, form, item) {
+  const merchantInput = String(form.find('input#merchantID, input[name="merchantID"]').first().val() ?? '').trim();
+  const tabularMerchant = $('#tabular-buybox [tabular-attribute-name="Vendido por"] .tabular-buybox-text, #merchant-info, #sellerProfileTriggerId').first();
+  const sellerHref = tabularMerchant.find('a[href*="seller="]').first().attr('href')
+    || (tabularMerchant.is('a[href*="seller="]') ? tabularMerchant.attr('href') : '')
+    || '';
+  let linkSellerId = '';
+  if (sellerHref) {
+    try {
+      linkSellerId = new URL(sellerHref, amazonOrigin).searchParams.get('seller') ?? '';
+    } catch {
+      linkSellerId = '';
+    }
+  }
+  const merchantText = tabularMerchant.text().replace(/\s+/g, ' ').trim().toLowerCase();
+  if (!merchantInput && !linkSellerId && !merchantText) return true;
+
+  if (item.sellerId === 'AMAZON_DIRECT') {
+    if (linkSellerId) return false;
+    if (merchantText) return /amazon\.com\.br/i.test(merchantText);
+    return /amazon/i.test(merchantInput) || merchantInput === 'A1ZZFT5FULY4LN';
+  }
+  if (item.sellerId) {
+    const actualId = linkSellerId || merchantInput;
+    if (actualId && actualId !== item.sellerId) return false;
+    if (item.seller && merchantText && !merchantText.includes(String(item.seller).replace(/\s+/g, ' ').trim().toLowerCase())) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function extractPdpBuyNowForm($, item) {
   const form = $('form#addToCart').first();
   if (!form.length) return null;
+  if (!pdpSellerMatches($, form, item)) return null;
   const buyBtn = form.find('input[name="submit.buy-now"], #buy-now-button').first();
   if (!buyBtn.length) return null;
   const params = formToParams($, form, buyBtn.attr('name') === 'submit.buy-now' ? 'submit.buy-now' : null);
@@ -287,6 +320,7 @@ export async function runAmazonHybridPurchase({
   let finalizationStarted = false;
   let checkoutOpened = false;
   let purchaseCompleted = false;
+  let pageNavigated = false;
   const snapshots = new Map();
 
   const setStage = async (status, message, details) => {
@@ -325,7 +359,7 @@ export async function runAmazonHybridPurchase({
       }
       const resUrl = String(res?.url ?? url);
       const html = String(res?.html ?? '');
-      if (page) snapshots.set(page, { html, url: resUrl });
+      if (page) snapshots.set(page, { html, url: resUrl, status: res.status });
       if (/\/ap\/(?:signin|cvf)|account-verification/i.test(resUrl)) {
         throw Object.assign(new Error('A Amazon exige login ou verificação no perfil Compra.'), { code: 'SESSION_REQUIRED' });
       }
@@ -431,9 +465,11 @@ export async function runAmazonHybridPurchase({
     });
     let opened = await hammerBuyNow(buyParams.toString());
 
-    // Se o token caiu (400/403) ou não abriu direto (ex.: precisa ler BuyBox/renovar token), tenta 1 leitura da PDP
-    if (opened?.tokenInvalid || (!opened && !item.offerId)) {
-      if (opened?.tokenInvalid) {
+    // Se o token caiu (400/403) ou não abriu direto (ex.: token velho ou offerId expirado), tenta 1 leitura da PDP
+    if (!opened || opened.tokenInvalid) {
+      const prevToken = token;
+      const wasTokenInvalid = Boolean(opened?.tokenInvalid);
+      if (wasTokenInvalid) {
         sessionHandle?.dropCsrfToken?.();
         cachedCsrf = null;
       }
@@ -446,7 +482,7 @@ export async function runAmazonHybridPurchase({
         cachedCsrf = freshToken;
         await sessionHandle?.setCsrfToken?.(freshToken);
       }
-      if (item.offerId && freshToken) {
+      if (item.offerId && freshToken && (wasTokenInvalid || freshToken !== prevToken)) {
         buyParams = buildHotBuyNowParams({
           asin: item.itemId,
           qty: item.quantity,
@@ -455,7 +491,8 @@ export async function runAmazonHybridPurchase({
           sessionId: sid,
         });
         opened = await hammerBuyNow(buyParams.toString());
-      } else if (pdpForm?.params) {
+      }
+      if ((!opened || opened.tokenInvalid) && pdpForm?.params) {
         opened = await hammerBuyNow(pdpForm.params.toString());
       }
     }
@@ -619,6 +656,7 @@ export async function runAmazonHybridPurchase({
       }
       let finalUrl = placeRes.url;
       if (!thankYou.ready && page && THANK_YOU_URL_RE.test(placeRes.url)) {
+        pageNavigated = true;
         await gotoAmazonPage(page, placeRes.url, { timeout: 20000, signal, readHtml: readPurchaseHtml });
         const deadline = Date.now() + 25000;
         while (Date.now() < deadline) {
@@ -653,6 +691,7 @@ export async function runAmazonHybridPurchase({
     let pix;
     let finalPixUrl = placeRes.url;
     if (page) {
+      pageNavigated = true;
       await gotoAmazonPage(page, placeRes.url, { timeout: 20000, signal, readHtml: readPurchaseHtml });
       const deadline = Date.now() + 25000;
       while (Date.now() < deadline) {
@@ -705,7 +744,7 @@ export async function runAmazonHybridPurchase({
     try {
       if (page && dataDirectory) {
         error.diagnosticFile = await saveAmazonFailureHtml({
-          dataDirectory, projectRoot, page, popup: null, snapshots, checkpoint,
+          dataDirectory, projectRoot, page, popup: null, snapshots, checkpoint, preferSnapshot: !pageNavigated,
         });
       }
     } catch {
