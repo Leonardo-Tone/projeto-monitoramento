@@ -120,6 +120,7 @@ fun ProductsScreen(
         auto: Boolean,
         expectedSellerId: String?,
         notificationLevel: String,
+        priority: Boolean,
     ) -> Unit,
     onRemoveProduct: (String) -> Unit,
     onConsumeShareUrl: () -> Unit,
@@ -567,9 +568,9 @@ fun ProductsScreen(
             existing = editingProduct,
             prefillUrl = prefillUrl,
             onDismiss = { showProductDialog = false },
-            onConfirm = { url, name, target, quantity, alert, auto, sellerId, notifLevel ->
+            onConfirm = { url, name, target, quantity, alert, auto, sellerId, notifLevel, priority ->
                 showProductDialog = false
-                onSaveProduct(editingProduct?.id, url, name, target, quantity, alert, auto, sellerId, notifLevel)
+                onSaveProduct(editingProduct?.id, url, name, target, quantity, alert, auto, sellerId, notifLevel, priority)
             },
         )
     }
@@ -774,6 +775,7 @@ private fun ProductCard(
         val flags = buildList {
             if (product.alert) add("Alerta")
             if (product.auto) add("Compra auto")
+            if (product.store == "amazon" && product.priority) add("Prioridade")
             if (product.notificationLevel != "inherit") add("Alarme: ${product.notificationLevel}")
         }
         if (flags.isNotEmpty()) {
@@ -982,6 +984,7 @@ private fun ProductEditorDialog(
         auto: Boolean,
         expectedSellerId: String?,
         notificationLevel: String,
+        priority: Boolean,
     ) -> Unit,
 ) {
     val colors = VigiaThemeColors.current
@@ -992,6 +995,7 @@ private fun ProductEditorDialog(
     var qtyStr by remember { mutableStateOf((existing?.quantity ?: 1).toString()) }
     var alert by remember { mutableStateOf(existing?.alert ?: true) }
     var auto by remember { mutableStateOf(existing?.auto ?: false) }
+    var priority by remember { mutableStateOf(existing?.priority ?: false) }
     var sellerId by remember { mutableStateOf(existing?.expectedSellerId.orEmpty()) }
     var notifLevel by remember { mutableStateOf(existing?.notificationLevel ?: "inherit") }
     var levelMenuExpanded by remember { mutableStateOf(false) }
@@ -1088,7 +1092,23 @@ private fun ProductEditorDialog(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text("Compra automática", color = colors.ink)
-                Switch(checked = auto, onCheckedChange = { auto = it })
+                Switch(checked = auto, onCheckedChange = {
+                    auto = it
+                    if (!it) priority = false
+                })
+            }
+            if (detectedStore == "amazon") {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text("Prioridade (Buy Now direto · máx. 2)", color = colors.ink)
+                    Switch(checked = priority, onCheckedChange = {
+                        priority = it
+                        if (it) auto = true
+                    })
+                }
             }
             Box {
                 val label = notificationLevelOptions.firstOrNull { it.first == notifLevel }?.second ?: notifLevel
@@ -1130,7 +1150,7 @@ private fun ProductEditorDialog(
                     onClick = {
                         val parsedTarget = targetStr.replace(',', '.').trim().toDoubleOrNull()
                         val parsedQty = qtyStr.trim().toIntOrNull() ?: 1
-                        onConfirm(url, name, parsedTarget, parsedQty, alert, auto, sellerId, notifLevel)
+                        onConfirm(url, name, parsedTarget, parsedQty, alert, auto, sellerId, notifLevel, priority)
                     },
                     modifier = Modifier.weight(1f).height(46.dp),
                 ) { Text("Salvar", fontWeight = FontWeight.SemiBold) }

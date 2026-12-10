@@ -49,7 +49,7 @@ export function summarizeCycleOutcome(entries) {
 
 export async function startAmazon({projectRoot,dataDirectory,products,signal,onResult,onEvent,onStatus,onCycle=()=>{},onDiagnostic=()=>{},consultar=null,settings,withMonitoringRead=work=>work(),getProducts=null,registerRecheck=()=>{},onCaptcha=null,intervalSeconds=15,getIntervalMs=null,initialDelayMs=0}) {
   if(signal.aborted)return;
-  const safeIntervalSec=Math.max(15,Math.min(120,Math.round(Number(intervalSeconds)||15)));
+  const safeIntervalSec=Math.max(1,Math.min(86400,Math.round(Number(intervalSeconds)||15)));
   const safeInitialDelayMs=Math.max(0,Math.round(Number(initialDelayMs)||0));
   const recovery=await recoverAbandonedAmazonLock(dataDirectory);
   if(recovery.activePid)throw new Error(`A Amazon já está sendo usada pelo processo ${recovery.activePid}. O monitor ativo foi preservado.`);
@@ -67,7 +67,7 @@ export async function startAmazon({projectRoot,dataDirectory,products,signal,onR
   const sleep=ms=>new Promise(resolve=>{if(signal.aborted)return resolve();const finish=()=>{clearTimeout(timer);signal.removeEventListener('abort',finish);resolve();};const timer=setTimeout(finish,ms);signal.addEventListener('abort',finish,{once:true});});
   const resolveAmazonIntervalSec=()=>{
     const raw=typeof getIntervalMs==='function'?Number(getIntervalMs()):safeIntervalSec*1000;
-    const sec=Number.isFinite(raw)&&raw>=10_000&&raw<=120_000?Math.round(raw/1000):safeIntervalSec;
+    const sec=Number.isFinite(raw)&&raw>=1_000&&raw<=86_400_000?Math.round(raw/1000):safeIntervalSec;
     return sec;
   };
   const runningMessage=()=>`Monitoramento ativo · atualizações a cada ${resolveAmazonIntervalSec()} s`;
@@ -250,7 +250,7 @@ export async function startML({projectRoot,dataDirectory,products,signal,onResul
   const parseMetadata=createMetadataParser(projectRoot);
   const resolveIntervalMs=()=>{
     const raw=typeof getIntervalMs==='function'?getIntervalMs():(Number(intervalSeconds)||15)*1000;
-    return Math.max(15_000,Math.min(120_000,Math.round(raw||15_000)));
+    return Math.max(1_000,Math.min(86_400_000,Math.round(raw||15_000)));
   };
   const safeInitialDelayMs=Math.max(0,Math.round(Number(initialDelayMs)||0));
   const runningMessage=()=>`Monitoramento ativo · atualizações a cada ${Math.round(resolveIntervalMs()/1000)} s`;

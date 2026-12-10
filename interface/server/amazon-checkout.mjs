@@ -19,6 +19,9 @@ export function sellerMatches(actual, expected) {
   if (expected.sellerId === 'AMAZON_DIRECT') {
     return /^amazon\.com\.br$/i.test(actual.seller ?? '');
   }
+  if (expected.sellerId === 'ANY') {
+    return Boolean(String(actual.seller ?? '').trim());
+  }
   return Boolean(expected.sellerId && actual.sellerId === expected.sellerId);
 }
 
@@ -190,8 +193,12 @@ export function validateAmazonReview(review, item, rules) {
     throw new Error('Pix, endereço ou entrega não confirmados na revisão da Amazon.');
   }
   const { subtotalCents, grossShipping, beforeDiscountCents, shippingDiscount, pixDiscountCents, totalCents } = review;
+  const expectedSubtotal = Number.isSafeInteger(item.unitCents) ? item.unitCents * item.quantity : null;
+  const subtotalMatches = expectedSubtotal !== null
+    ? subtotalCents === expectedSubtotal
+    : (subtotalCents > 0 && subtotalCents % item.quantity === 0);
   if (review.unknownAdjustments || ![subtotalCents, grossShipping, beforeDiscountCents, shippingDiscount, pixDiscountCents, totalCents].every(Number.isSafeInteger) ||
-      subtotalCents !== item.unitCents * item.quantity || shippingDiscount > grossShipping ||
+      !subtotalMatches || shippingDiscount > grossShipping ||
       grossShipping < 0 || totalCents <= 0 || subtotalCents + grossShipping !== beforeDiscountCents ||
       beforeDiscountCents - shippingDiscount - pixDiscountCents !== totalCents) {
     throw new Error('Os valores da revisão da Amazon não foram conciliados.');

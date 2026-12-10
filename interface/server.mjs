@@ -23,7 +23,7 @@ const projectRoot=resolve(process.env.MONITOR_PROJECT_ROOT??join(directory,'..')
 const defaultData=join(directory,'.data');
 const appVersion=JSON.parse(await readFile(join(directory,'package.json'),'utf8')).version;
 
-const SYNC_INPUT_FIELDS = ['id', 'store', 'url', 'name', 'target', 'quantity', 'alert', 'auto', 'expectedSellerId', 'notificationLevel'];
+const SYNC_INPUT_FIELDS = ['id', 'store', 'url', 'name', 'target', 'quantity', 'alert', 'auto', 'priority', 'expectedSellerId', 'notificationLevel'];
 const PRODUCT_ID_RE = /^[a-zA-Z0-9-]{1,64}$/;
 const LOCAL_STATE_TTL_MS = 5 * 60 * 1000;
 
@@ -62,6 +62,7 @@ export function applyRemoteUserData(service, remoteData) {
     const seenIds = new Set();
     const seenKeys = new Set();
     const counts = { amazon: 0, ml: 0 };
+    let amazonPriorityCount = 0;
     for (const raw of remoteData.products) {
       try {
         if (!raw || typeof raw !== 'object' || typeof raw.id !== 'string' || !PRODUCT_ID_RE.test(raw.id)) continue;
@@ -76,6 +77,8 @@ export function applyRemoteUserData(service, remoteData) {
           (candidateLocal.catalog ?? null) === (probe.catalog ?? null);
         const validated = sameIdentity ? { ...productInput(picked, candidateLocal), id: picked.id } : { ...probe, id: picked.id };
         if (validated.auto && validated.target === null) validated.auto = false;
+        if (validated.store !== 'amazon' || !validated.auto || validated.target === null) validated.priority = false;
+        if (validated.priority && ++amazonPriorityCount > 2) validated.priority = false;
         if (sameIdentity) {
           if (candidateLocal.target !== validated.target || candidateLocal.expectedSellerId !== validated.expectedSellerId || candidateLocal.alert !== validated.alert) {
             delete validated.mlConfirmation;
@@ -95,6 +98,7 @@ export function applyRemoteUserData(service, remoteData) {
     service.settings = validateSettings(remoteData.settings);
     service.registry.settings = service.settings;
   }
+  service.amazonPriorityWatcher?.sync?.();
   return true;
 }
 
@@ -237,7 +241,7 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
             if(Array.isArray(disarmedIds)&&disarmedIds.length){
               const set=new Set(disarmedIds);
               for(const p of service.registry.products){
-                if(set.has(p.id)&&p.auto)p.auto=false;
+                if(set.has(p.id)&&(p.auto||p.priority)){p.auto=false;p.priority=false;}
               }
             }
             lastAppliedRemoteUpdatedAt=err.conflictData.updatedAt??lastAppliedRemoteUpdatedAt;
@@ -621,7 +625,12 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
         }
         if(req.method==='POST'&&url.pathname==='/api/monitoring/interval'){
           const intervalSeconds=Number(input.intervalSeconds);
-          if(!Number.isInteger(intervalSeconds)||intervalSeconds<15||intervalSeconds>120){
+          const isAdmin=!authClient.enabled||authClient.user?.role==='admin';
+          if(isAdmin){
+            if(!Number.isInteger(intervalSeconds)||intervalSeconds<1||intervalSeconds>86400){
+              return json(400,{error:'O intervalo deve ser um número inteiro a partir de 1 segundo.'});
+            }
+          }else if(!Number.isInteger(intervalSeconds)||intervalSeconds<15||intervalSeconds>120){
             return json(400,{error:'O intervalo deve ser um número inteiro entre 15 e 120 segundos.'});
           }
           try {
@@ -692,7 +701,7 @@ export async function createApplication({dataDirectory=defaultData,adapters,refe
         const operation=async()=>{
           let shouldSync=false;
           if(req.method==='POST'&&url.pathname==='/api/products'){await service.add(input);shouldSync=true;}
-          else if(req.method==='PATCH'&&url.pathname==='/api/settings'){await service.updateSettings(input);shouldSync=true;}
+          else if(req.method==='PATCH'&&url.pathname==='/api/settings'){await service.updateSettings(input,{isAdmin:!authClient.enabled||authClient.user?.role==='admin'});shouldSync=true;}
           else if(req.method==='POST'&&url.pathname==='/api/import'){
             const references=referenceProducts??JSON.parse(await readFile(join(directory,'server/reference-products.json'),'utf8'));
             await service.importProducts(references);

@@ -811,6 +811,7 @@ export function createVpsServer({
             schedule = db.setMonitoringState(session.user.id, {
               running,
               intervalSeconds: body.intervalSeconds,
+              role: session.user.role,
               updatedBy: session.deviceType === 'android'
                 ? (session.pairedDevice?.deviceName || 'Android')
                 : (body.pcId || session.deviceLabel || 'PC'),

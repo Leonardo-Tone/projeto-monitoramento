@@ -259,7 +259,7 @@ test('uncertain finalization is persisted and never automatically repeated after
   assert.equal(f.registry.purchaseOrders[0].status,'UNCERTAIN');
   assert.ok(f.registry.products.every(p=>p.auto===true));
   await f.manager.cycle('amazon');await f.manager.cycle('ml',{ids:['p1','p2']});assert.equal(f.registry.purchaseOrders.length,1);
-  await f.manager.resolve(f.registry.purchaseOrders[0].id);assert.ok(f.registry.products.every(p=>p.auto===false));
+  await f.manager.resolve(f.registry.purchaseOrders[0].id);assert.ok(f.registry.products.every(p=>p.auto===true));
 });
 test('interrupted persisted jobs are held for manual review rather than resumed',()=>{
   const f=managerFixture(async()=>{});f.registry.purchaseOrders.push({id:'old',status:'FINALIZING',items:[{productId:'p1'}]});
@@ -290,4 +290,17 @@ test('native notification payload uses direct Electron arguments without shell i
     const child=new EventEmitter();child.stdout=new EventEmitter();payload=JSON.parse(Buffer.from(args[1],'base64url').toString('utf8'));queueMicrotask(()=>child.stdout.emit('data',Buffer.from('ACK '+payload.id+'\n')));child.kill=()=>{};return child;
   }});
   assert.equal(payload.message,'Literal $(test) `text`');assert.ok(!argumentsList.some(a=>a.includes('Literal')));
+});
+test('failed BLOCKED and CANCELLED purchases never disable automatic purchase, even after resolve',async()=>{
+  const f=managerFixture(async()=>{throw new Error('Produto indisponível no checkout.');});
+  await f.manager.cycle('amazon');await f.manager.cycle('ml',{ids:['p1']});await f.manager.task;
+  assert.equal(f.registry.purchaseOrders[0].status,'BLOCKED');
+  assert.equal(f.registry.products[0].auto,true);
+  await f.manager.resolve(f.registry.purchaseOrders[0].id);
+  assert.equal(f.registry.purchaseOrders[0].status,'CLOSED');
+  assert.equal(f.registry.products[0].auto,true);
+  f.registry.purchaseOrders.push({id:'cancelled-1',store:'amazon',status:'CANCELLED',items:[{productId:'p2'}]});
+  await f.manager.resolve('cancelled-1');
+  assert.equal(f.registry.purchaseOrders[1].status,'CLOSED');
+  assert.equal(f.registry.products[1].auto,true);
 });

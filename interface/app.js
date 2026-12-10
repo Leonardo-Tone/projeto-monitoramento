@@ -15,6 +15,7 @@ const icons = {
   check: '<path d="m7 12 3 3 7-7"/><circle cx="12" cy="12" r="9"/>',
   bell: '<path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/>',
   bolt: '<path d="m14 2-10 12h7l-1 8 10-12h-7Z"/>',
+  flame: '<path d="M12 2c.5 3.5-2 5.5-2 8.5a4 4 0 0 0 8 0c0-3-2-5-2-5s-.5 2-2 2.5C13.5 5 12 2 12 2Z"/><path d="M12 22a7 7 0 0 1-7-7c0-3.5 2.5-6.5 4.5-8.5 0 2 1 3.5 2.5 4.5"/>',
   plus: '<path d="M12 5v14M5 12h14"/>',
   search: '<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/>',
   play: '<path d="m8 4 12 8-12 8Z"/>',
@@ -168,9 +169,13 @@ function switchControl(p, key, label, icon) {
 function productCard(p) {
   const status = p.error ? ['unknown','Leitura desatualizada'] : p.rawAvailable===true&&p.eligible===false ? ['unavailable','Fora do filtro'] : p.available === true ? ['available','Disponível'] : p.available === false ? ['unavailable','Indisponível'] : ['unknown',p.observation==='identity_mismatch'?'Oferta divergente':p.observation==='unknown_identity'?'Identidade não confirmada':p.lastCheckedAt?'Não observado':'Aguardando consulta'];
   const price = p.price === null ? '<div class="price empty">Preço não informado</div>' : `<div class="price"><small>R$</small>${money.format(p.price)}</div>`;
+  const priorityTag = p.store === 'amazon' && p.priority ? '<span class="priority-tag">Prioridade · Buy Now</span>' : '';
+  const priorityControl = p.store === 'amazon'
+    ? `<label class="control-label priority-control ${p.priority ? 'is-active' : ''}" title="Consulta direta via Buy Now (máx. 2 produtos Amazon)">${svg('flame')}Prioridade<span class="switch"><input type="checkbox" data-action="priority" data-id="${escapeHtml(p.id)}" aria-label="Prioridade Buy Now para ${escapeHtml(displayName(p))}" ${p.priority ? 'checked' : ''} ${productEditLocked() ? 'disabled' : ''}><span class="switch-track"></span></span></label>`
+    : '';
   return `<article class="product-card ${p.error?'has-error':''}" data-product="${escapeHtml(p.id)}" aria-label="${escapeHtml(displayName(p))}">
-    <div class="product-main"><div class="product-art ${escapeHtml(p.art)}">${p.imageUrl&&!isImageTemporarilyFailed(p.imageUrl)?`<img class="product-photo" src="${escapeHtml(p.imageUrl)}" alt="${escapeHtml(displayName(p))}" loading="lazy" decoding="async" referrerpolicy="no-referrer">`:''}${artwork(p.art)}</div><div class="product-info"><div class="product-tags"><span class="store-name ${p.store==='amazon'?'amazon':'ml'}">${storeNames[p.store]}</span><span class="sku">${escapeHtml(p.code)}</span>${p.pendingEdit?'<span class="sample-label">Alteração salva · próximo ciclo</span>':''}${p.sample?'<span class="sample-label">EXEMPLO</span>':''}</div><h3 class="product-title" title="${escapeHtml(displayName(p))}">${escapeHtml(displayName(p))}</h3><div class="seller-info"><span>${svg('shop')}Vendido por <strong>${escapeHtml(p.seller)}</strong></span><span>${svg('truck')}Entregue por <strong>${escapeHtml(p.delivery)}</strong></span>${p.store==='ml'?`<span class="reputation-label">Reputação: <strong>${escapeHtml(reputationLabel(p))}</strong></span>`:''}</div><div class="last-check">${svg('clock')}<span>Último monitoramento: <strong>${escapeHtml(formatTime(p.lastCheckedAt))}</strong></span>${p.error?'<span class="stale-tag">Desatualizado</span>':''}${p.eligibilityReason?`<span class="eligibility-note">${escapeHtml(p.eligibilityReason)}</span>`:''}</div>${p.error?`<div class="product-error">Tentativa em ${escapeHtml(formatTime(p.lastAttemptAt))}: ${escapeHtml(p.error)}</div>`:''}</div><div class="price-area">${price}<div class="freight-note">Preço sem frete · ${p.freight==null?'frete não informado':'frete R$ '+money.format(p.freight)}</div><span class="badge ${status[0]}"><i class="status-dot ${p.available===true?'green':''}"></i>${status[1]}</span></div><div class="product-actions">${p.url?`<a class="icon-button" href="${escapeHtml(p.url)}" target="_blank" rel="noopener noreferrer" aria-label="Abrir ${escapeHtml(displayName(p))} na loja" title="Abrir na loja">${svg('external')}</a>`:''}<button class="icon-button" data-action="history" data-id="${escapeHtml(p.id)}" title="Histórico de disponibilidade" aria-label="Histórico de disponibilidade de ${escapeHtml(displayName(p))}">${svg('clock')}</button><button class="icon-button" ${productEditLocked()?'disabled':''} data-action="edit" data-id="${escapeHtml(p.id)}" aria-label="Editar ${escapeHtml(displayName(p))}" title="Editar produto">${svg('edit')}</button><button class="icon-button delete-button" ${isLocked()?'disabled':''} data-action="remove" data-id="${escapeHtml(p.id)}" aria-label="Remover ${escapeHtml(displayName(p))}" title="Remover produto">${svg('trash')}</button></div></div>
-    <div class="product-controls">${switchControl(p,'alert','Alerta de disponibilidade','bell')}<span class="controls-divider"></span><label class="quantity-control">Quantidade<input class="quantity-input" type="number" min="1" max="100" step="1" data-action="quantity" data-id="${escapeHtml(p.id)}" value="${p.quantity??1}" ${productEditLocked()?'disabled':''} aria-label="Quantidade desejada para ${escapeHtml(displayName(p))}"></label><label class="target-control">Limite por unidade<span class="target-wrap"><span>R$</span><input class="target-input" ${productEditLocked()?'disabled':''} inputmode="decimal" maxlength="15" placeholder="Sem limite" data-action="target" data-id="${escapeHtml(p.id)}" value="${p.target===null?'':money.format(p.target)}" aria-label="Preço limite para ${escapeHtml(displayName(p))}"></span></label><span class="controls-divider"></span>${switchControl(p,'auto','Comprar automaticamente','bolt')}</div>
+    <div class="product-main"><div class="product-art ${escapeHtml(p.art)}">${p.imageUrl&&!isImageTemporarilyFailed(p.imageUrl)?`<img class="product-photo" src="${escapeHtml(p.imageUrl)}" alt="${escapeHtml(displayName(p))}" loading="lazy" decoding="async" referrerpolicy="no-referrer">`:''}${artwork(p.art)}</div><div class="product-info"><div class="product-tags"><span class="store-name ${p.store==='amazon'?'amazon':'ml'}">${storeNames[p.store]}</span><span class="sku">${escapeHtml(p.code)}</span>${priorityTag}${p.pendingEdit?'<span class="sample-label">Alteração salva · próximo ciclo</span>':''}${p.sample?'<span class="sample-label">EXEMPLO</span>':''}</div><h3 class="product-title" title="${escapeHtml(displayName(p))}">${escapeHtml(displayName(p))}</h3><div class="seller-info"><span>${svg('shop')}Vendido por <strong>${escapeHtml(p.seller)}</strong></span><span>${svg('truck')}Entregue por <strong>${escapeHtml(p.delivery)}</strong></span>${p.store==='ml'?`<span class="reputation-label">Reputação: <strong>${escapeHtml(reputationLabel(p))}</strong></span>`:''}</div><div class="last-check">${svg('clock')}<span>Último monitoramento: <strong>${escapeHtml(formatTime(p.lastCheckedAt))}</strong></span>${p.error?'<span class="stale-tag">Desatualizado</span>':''}${p.eligibilityReason?`<span class="eligibility-note">${escapeHtml(p.eligibilityReason)}</span>`:''}</div>${p.error?`<div class="product-error">Tentativa em ${escapeHtml(formatTime(p.lastAttemptAt))}: ${escapeHtml(p.error)}</div>`:''}</div><div class="price-area">${price}<div class="freight-note">Preço sem frete · ${p.freight==null?'frete não informado':'frete R$ '+money.format(p.freight)}</div><span class="badge ${status[0]}"><i class="status-dot ${p.available===true?'green':''}"></i>${status[1]}</span></div><div class="product-actions">${p.url?`<a class="icon-button" href="${escapeHtml(p.url)}" target="_blank" rel="noopener noreferrer" aria-label="Abrir ${escapeHtml(displayName(p))} na loja" title="Abrir na loja">${svg('external')}</a>`:''}<button class="icon-button" data-action="history" data-id="${escapeHtml(p.id)}" title="Histórico de disponibilidade" aria-label="Histórico de disponibilidade de ${escapeHtml(displayName(p))}">${svg('clock')}</button><button class="icon-button" ${productEditLocked()?'disabled':''} data-action="edit" data-id="${escapeHtml(p.id)}" aria-label="Editar ${escapeHtml(displayName(p))}" title="Editar produto">${svg('edit')}</button><button class="icon-button delete-button" ${isLocked()?'disabled':''} data-action="remove" data-id="${escapeHtml(p.id)}" aria-label="Remover ${escapeHtml(displayName(p))}" title="Remover produto">${svg('trash')}</button></div></div>
+    <div class="product-controls">${switchControl(p,'alert','Alerta de disponibilidade','bell')}<span class="controls-divider"></span><label class="quantity-control">Quantidade<input class="quantity-input" type="number" min="1" max="100" step="1" data-action="quantity" data-id="${escapeHtml(p.id)}" value="${p.quantity??1}" ${productEditLocked()?'disabled':''} aria-label="Quantidade desejada para ${escapeHtml(displayName(p))}"></label><label class="target-control">Limite por unidade<span class="target-wrap"><span>R$</span><input class="target-input" ${productEditLocked()?'disabled':''} inputmode="decimal" maxlength="15" placeholder="Sem limite" data-action="target" data-id="${escapeHtml(p.id)}" value="${p.target===null?'':money.format(p.target)}" aria-label="Preço limite para ${escapeHtml(displayName(p))}"></span></label><span class="controls-divider"></span>${switchControl(p,'auto','Comprar automaticamente','bolt')}${priorityControl}</div>
   </article>`;
 }
 function updateStats(){
@@ -330,11 +335,22 @@ $('product-list').addEventListener('error',e=>{if(e.target.classList.contains('p
 $('product-list').addEventListener('change',async e=>{
   const el=e.target,p=products.find(p=>p.id===el.dataset.id);if(!p)return;
   let patch;
+  let priorityActivatedCount=null;
   if(el.dataset.action==='quantity'){const quantity=Number(el.value);if(!Number.isInteger(quantity)||quantity<1||quantity>100){toast('Use uma quantidade inteira entre 1 e 100.');render();return;}patch={quantity};}
   else if(el.dataset.action==='target'){const value=parseMoney(el.value);if(Number.isNaN(value)){toast('Preço não salvo. Use um valor como 1.299,90.');render();return;}patch={target:value};}
-  else if(['alert','auto'].includes(el.dataset.action)){if(el.dataset.action==='auto'&&el.checked&&p.target===null){el.checked=false;toast('Defina primeiro um preço limite.');return;}patch={[el.dataset.action]:el.checked};}
+  else if(el.dataset.action==='priority'){
+    if(el.checked&&p.target===null){el.checked=false;toast('Defina primeiro um preço limite.');return;}
+    const activePriorities=products.filter(x=>x.store==='amazon'&&x.priority&&x.id!==p.id).length;
+    if(el.checked&&activePriorities>=2){el.checked=false;toast('Limite de até 2 produtos em modo Prioridade atingido.');return;}
+    patch=el.checked?(p.auto?{priority:true}:{auto:true,priority:true}):{priority:false};
+    if(el.checked)priorityActivatedCount=activePriorities+1;
+  }
+  else if(['alert','auto'].includes(el.dataset.action)){
+    if(el.dataset.action==='auto'&&el.checked&&p.target===null){el.checked=false;toast('Defina primeiro um preço limite.');return;}
+    patch=(el.dataset.action==='auto'&&!el.checked&&p.priority)?{auto:false,priority:false}:{[el.dataset.action]:el.checked};
+  }
   else return;
-  try{await queueProductControlPatch(p.id,patch);if(monitoring)toast('Alteração salva para o próximo ciclo.');else if(patch.auto)toast('Produto habilitado. Confira a compra automática nas configurações da loja.');}
+  try{await queueProductControlPatch(p.id,patch);if(monitoring)toast('Alteração salva para o próximo ciclo.');else if(priorityActivatedCount!=null)toast(`Prioridade ativada (${priorityActivatedCount}/2): consulta direta no Buy Now.`);else if(patch.auto)toast('Produto habilitado. Confira a compra automática nas configurações da loja.');}
   catch(error){toast(error.message);render();}
 });
 $('product-list').addEventListener('click',e=>{
@@ -507,6 +523,13 @@ function renderMonitoringScheduleSummary(schedule,pcs){
   const note=$('monitoring-effective-note');
   const input=$('monitoring-interval-input');
   if(!note||!input)return;
+  if(hasUnrestrictedInterval()){
+    input.min='1';
+    input.removeAttribute('max');
+  }else{
+    input.min='15';
+    input.max='120';
+  }
   const intervalSec=schedule?.intervalSeconds??30;
   input.value=String(intervalSec);
   const onlineCount=schedule?.activePcCount??(Array.isArray(pcs)?pcs.filter(p=>p.online).length:0);
@@ -535,8 +558,9 @@ $('save-interval-btn')?.addEventListener('click',async()=>{
   const errEl=$('general-settings-error')||$('devices-error');
   if(errEl)errEl.textContent='';
   const val=Number($('monitoring-interval-input').value);
-  if(!Number.isInteger(val)||val<15||val>120){
-    if(errEl)errEl.textContent='Informe um intervalo inteiro entre 15 e 120 segundos.';
+  const unrestricted=hasUnrestrictedInterval();
+  if(!Number.isInteger(val)||(unrestricted?(val<1||val>86400):(val<15||val>120))){
+    if(errEl)errEl.textContent=unrestricted?'Informe um intervalo inteiro a partir de 1 segundo.':'Informe um intervalo inteiro entre 15 e 120 segundos.';
     return;
   }
   try {
@@ -691,7 +715,7 @@ function renderPurchases(){
 $('notification-test').addEventListener('click',async()=>{try{await action('notifications/test');const last=state.notifications.at(-1);toast(last?.status==='SENT'?'Notificação enviada ao Windows.':last?.error??'Confira o estado das notificações.');}catch(e){toast(e.message);}});
 $('purchase-orders').addEventListener('click',async e=>{
   const copy=e.target.closest('[data-copy-pix]');if(copy){const order=state.purchases.orders.find(o=>o.id===copy.dataset.copyPix);if(order)try{await navigator.clipboard.writeText(order.code);toast('Código Pix copiado. Confira o valor no banco antes de pagar.');}catch{toast('Selecione o código no campo para copiar.');}return;}
-  const resolve=e.target.closest('[data-resolve-order]');if(resolve)try{await action('purchases/'+encodeURIComponent(resolve.dataset.resolveOrder)+'/resolve');toast('Produtos desarmados. O estado de pagamento não foi alterado.');}catch(error){toast(error.message);}
+  const resolve=e.target.closest('[data-resolve-order]');if(resolve){const targetOrder=state?.purchases?.orders?.find(o=>o.id===resolve.dataset.resolveOrder);const succeeded=['PIX_PENDING','CARD_PAID'].includes(targetOrder?.status);try{await action('purchases/'+encodeURIComponent(resolve.dataset.resolveOrder)+'/resolve');toast(succeeded?'Pedido revisado. O estado de pagamento não foi alterado.':'Tentativa arquivada. Compra automática mantida.');}catch(error){toast(error.message);}}
 });
 
 async function refresh(){
@@ -751,6 +775,10 @@ function canAccessAdmin(auth) {
   return Boolean(auth?.enabled && auth.authenticated && auth.user?.role === 'admin');
 }
 
+function hasUnrestrictedInterval() {
+  return !state?.auth?.enabled || canAccessAdmin(state?.auth);
+}
+
 function isAdminWriteLocked() {
   return !connected || !canAccessAdmin(state?.auth) || Boolean(state?.auth?.offlineMode) || adminBusy;
 }
@@ -766,6 +794,16 @@ function syncAdminControls() {
   }
   const refreshBtn = $('admin-refresh');
   if (refreshBtn) refreshBtn.disabled = locked;
+  const intervalInput = $('monitoring-interval-input');
+  if (intervalInput) {
+    if (hasUnrestrictedInterval()) {
+      intervalInput.min = '1';
+      intervalInput.removeAttribute('max');
+    } else {
+      intervalInput.min = '15';
+      intervalInput.max = '120';
+    }
+  }
   if (activeView === 'admin') {
     document.querySelectorAll('#admin-allowlist-list [data-toggle-role-email], #admin-allowlist-list [data-revoke-email]').forEach(btn => {
       btn.disabled = locked;

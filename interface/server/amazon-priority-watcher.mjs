@@ -1,0 +1,455 @@
+import { createRequire } from 'node:module';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { MAX_AMAZON_PRIORITY_PRODUCTS } from './model.mjs';
+import { amazonOrigin, cents, createAmazonCheckoutParser } from './amazon-checkout.mjs';
+import { isAmazonShoppingWall } from './amazon-navigation.mjs';
+import {
+  buildHotBuyNowParams,
+  extractCsrf,
+  extractPid,
+  extractPdpBuyNowForm,
+  findCheckoutOrderForm,
+  createPageHttpClient,
+  PRIME_INTERSTITIAL_RE,
+} from './amazon-fast-purchase.mjs';
+
+export const DEFAULT_PRIORITY_INTERVAL_MS = 1500;
+const DEFAULT_HTTP_503_BACKOFF_MS = 45_000;
+const CAPTCHA_PATTERN = /<title[^>]*>\s*robot check|id=["']captchacharacters["']|\/errors\/validateCaptcha/i;
+const SESSION_URL_PATTERN = /\/ap\/(?:signin|cvf)|account-verification/i;
+
+function cheerioLoader(projectRoot) {
+  return createRequire(join(projectRoot, 'Amazon', 'amazon-monitor-core', 'package.json'))('cheerio').load;
+}
+
+export function findEligibleAodOffer(product, amazonSettings) {
+  const limitCents = Math.round(Number(product?.target) * 100);
+  const qty = Number(product?.quantity) || 1;
+  if (!Number.isSafeInteger(limitCents) || limitCents <= 0) return null;
+  const onlyAmazon = Boolean(amazonSettings?.onlyAmazon);
+  const offers = (product?.amazonOffers ?? []).filter(o =>
+    o?.offerId &&
+    (!onlyAmazon || o.categoria === 'AMAZON_DIRETA') &&
+    Number.isSafeInteger(o.precoNormalCentavos) &&
+    o.precoNormalCentavos > 0 &&
+    o.precoNormalCentavos <= limitCents &&
+    (o.minQty == null || qty >= o.minQty) &&
+    (o.maxQty == null || qty <= o.maxQty)
+  );
+  offers.sort((a, b) => a.precoNormalCentavos - b.precoNormalCentavos);
+  return offers[0] ?? null;
+}
+
+export function extractPdpPriceCents($) {
+  const selectors = [
+    '#corePrice_feature_div .a-offscreen',
+    '#corePriceDisplay_desktop_feature_div .a-offscreen',
+    '.apexPriceToPay .a-offscreen',
+    '#priceblock_ourprice',
+    '#priceblock_dealprice',
+  ];
+  for (const sel of selectors) {
+    const raw = $(sel).first().text();
+    if (raw && raw.trim()) {
+      const parsed = cents(raw);
+      if (parsed !== null) return parsed;
+    }
+  }
+  return null;
+}
+
+/**
+ * Polls up to `MAX_AMAZON_PRIORITY_PRODUCTS` flagged Amazon products directly via
+ * `POST /checkout/entry/buynow`, bypassing AOD cache lag and handing opened checkouts
+ * straight to `PurchaseManager` without re-posting Buy Now.
+ */
+export class AmazonPriorityWatcher {
+  constructor({
+    projectRoot,
+    warmSession = null,
+    getSettings,
+    getProducts,
+    getOrders = () => [],
+    isAmazonRunning,
+    isPurchaseBusy,
+    isPurchaseProfileOpen,
+    isMonitorPaused = () => false,
+    onCheckoutOpened,
+    onCaptcha = null,
+    onProbe = null,
+    httpClient = null,
+    enabled = true,
+    intervalMs = DEFAULT_PRIORITY_INTERVAL_MS,
+    pdpRefreshEvery = 15,
+    http503BackoffMs = DEFAULT_HTTP_503_BACKOFF_MS,
+    sleep = null,
+    random = Math.random,
+  }) {
+    Object.assign(this, {
+      projectRoot,
+      warmSession,
+      getSettings,
+      getProducts,
+      getOrders,
+      isAmazonRunning,
+      isPurchaseBusy,
+      isPurchaseProfileOpen,
+      isMonitorPaused,
+      onCheckoutOpened,
+      onCaptcha,
+      onProbe,
+      httpClient,
+      enabled,
+      intervalMs,
+      pdpRefreshEvery,
+      http503BackoffMs,
+      sleep,
+      random,
+    });
+    this._parser = null;
+    this._$load = null;
+    this.probesByAsin = new Map();
+    this.ineligibleBuyBoxByAsin = new Map();
+    this.controller = null;
+    this.loopPromise = null;
+    this.cursor = 0;
+    this.fallbackCsrf = '';
+  }
+
+  getParser() {
+    if (!this._parser) this._parser = createAmazonCheckoutParser(this.projectRoot);
+    return this._parser;
+  }
+
+  getCheerio() {
+    if (!this._$load) this._$load = cheerioLoader(this.projectRoot);
+    return this._$load;
+  }
+
+  eligiblePriorityProducts() {
+    const orders = (this.getOrders?.() ?? []).filter(o => !['CANCELLED', 'CLOSED'].includes(o.status));
+    const blockedProductIds = new Set(orders.flatMap(o => (o.items ?? []).map(i => i.productId)));
+    const blockedAsins = new Set(
+      orders.filter(o => o.store === 'amazon').flatMap(o => (o.items ?? []).map(i => i.itemId))
+    );
+    return (this.getProducts?.() ?? [])
+      .filter(p =>
+        p?.store === 'amazon' &&
+        p.priority === true &&
+        p.auto === true &&
+        /^[A-Z0-9]{10}$/.test(p.code ?? '') &&
+        Number.isFinite(p.target) &&
+        p.target > 0 &&
+        !blockedProductIds.has(p.id) &&
+        !blockedAsins.has(p.code)
+      )
+      .slice(0, MAX_AMAZON_PRIORITY_PRODUCTS);
+  }
+
+  shouldRun() {
+    if (!this.enabled) return false;
+    if (!this.isAmazonRunning?.()) return false;
+    if (!this.getSettings?.()?.amazon?.purchase?.enabled) return false;
+    if (this.isPurchaseProfileOpen?.()) return false;
+    return this.eligiblePriorityProducts().length > 0;
+  }
+
+  sync() {
+    if (!this.shouldRun()) {
+      this.controller?.abort();
+      return;
+    }
+    if (this.loopPromise) return;
+    const ctrl = new AbortController();
+    this.controller = ctrl;
+    this.loopPromise = this.loop(ctrl.signal).catch(() => {}).finally(() => {
+      if (this.controller === ctrl) this.controller = null;
+      this.loopPromise = null;
+    });
+  }
+
+  async stop() {
+    this.controller?.abort();
+    if (this.loopPromise) {
+      await this.loopPromise.catch(() => {});
+    }
+  }
+
+  async waitMs(ms, signal) {
+    if (signal?.aborted || ms <= 0) return;
+    if (typeof this.sleep === 'function') {
+      await this.sleep(ms, signal);
+      return;
+    }
+    await delay(ms, undefined, { signal }).catch(() => {});
+  }
+
+  jitteredDelayMs() {
+    const base = Math.max(400, Number(this.intervalMs) || DEFAULT_PRIORITY_INTERVAL_MS);
+    const factor = 0.85 + (this.random() * 0.3);
+    return Math.round(base * factor);
+  }
+
+  async loop(signal) {
+    while (!signal.aborted && this.shouldRun()) {
+      if (this.isPurchaseBusy?.() || this.isMonitorPaused?.() || this.isPurchaseProfileOpen?.()) {
+        await this.waitMs(500, signal);
+        continue;
+      }
+      const list = this.eligiblePriorityProducts();
+      if (!list.length) break;
+      const product = list[this.cursor++ % list.length];
+      let outcome = 'out_of_stock';
+      try {
+        const res = await this.probeOnce(product, { signal });
+        outcome = res?.outcome ?? 'out_of_stock';
+        this.onProbe?.({ asin: product.code, productId: product.id, outcome });
+      } catch (err) {
+        if (signal.aborted || err?.name === 'AbortError') break;
+        if (err?.code === 'CAPTCHA') outcome = 'captcha';
+        else if (err?.code === 'SESSION_REQUIRED') outcome = 'session_required';
+        else outcome = 'error';
+      }
+      if (signal.aborted) break;
+      if (outcome === 'http_503') {
+        await this.waitMs(this.http503BackoffMs, signal);
+      } else if (outcome === 'captcha') {
+        void Promise.resolve(this.onCaptcha?.(product)).catch(() => {});
+        await this.waitMs(10_000, signal);
+      } else if (outcome === 'session_required') {
+        await this.waitMs(15_000, signal);
+      } else {
+        await this.waitMs(this.jitteredDelayMs(), signal);
+      }
+    }
+  }
+
+  async probeOnce(product, { signal } = {}) {
+    signal?.throwIfAborted?.();
+    const settings = this.getSettings?.() ?? {};
+    const $load = this.getCheerio();
+    const parser = this.getParser();
+    const asin = product.code;
+    const quantity = Number.isInteger(product.quantity) && product.quantity > 0 ? product.quantity : 1;
+    const limitCents = Math.round(Number(product.target) * 100);
+    const onlyAmazon = Boolean(settings.amazon?.onlyAmazon);
+
+    const sessionHandle = this.warmSession ? await this.warmSession.acquirePage({ signal }) : null;
+    const transport = this.httpClient ?? (sessionHandle?.page ? createPageHttpClient(sessionHandle.page) : null);
+    if (!transport) return { outcome: 'no_transport' };
+
+    const readSessionId = async () => {
+      if (!sessionHandle?.page?.evaluate) return '';
+      return sessionHandle.page.evaluate(() => {
+        const m = document.cookie.match(/(?:^|; )session-id=([^;]*)/);
+        return m ? decodeURIComponent(m[1]) : '';
+      }).catch(() => '');
+    };
+
+    const classifyResponse = (res) => {
+      const resUrl = String(res?.url ?? '');
+      const html = String(res?.html ?? '');
+      if (SESSION_URL_PATTERN.test(resUrl)) return 'session_required';
+      if (res?.status === 503) return 'http_503';
+      if (isAmazonShoppingWall(resUrl, html) || /\/errors\/validateCaptcha/i.test(resUrl) || CAPTCHA_PATTERN.test(html)) {
+        return 'captcha';
+      }
+      return null;
+    };
+
+    const sendBuyNow = async (body) => {
+      let res;
+      try {
+        res = await transport({
+          url: '/checkout/entry/buynow',
+          method: 'POST',
+          headers: { 'content-type': 'application/x-www-form-urlencoded' },
+          body,
+          timeoutMs: 2500,
+        });
+      } catch (err) {
+        if (err?.name === 'AbortError' || /abort|timed? ?out/i.test(err?.message ?? '')) {
+          return { outcome: 'timeout' };
+        }
+        throw err;
+      }
+      if (res?.timedOut) return { outcome: 'timeout' };
+      const problem = classifyResponse(res);
+      if (problem) return { outcome: problem };
+      if (res.status === 400 || res.status === 403) {
+        sessionHandle?.dropCsrfToken?.();
+        this.fallbackCsrf = '';
+        return { outcome: 'token_invalid' };
+      }
+      const html = String(res.html ?? '');
+      const resUrl = String(res.url ?? '');
+      const pid = extractPid(resUrl, html);
+      if (pid) {
+        const $ = $load(html);
+        if (PRIME_INTERSTITIAL_RE.test(html) || findCheckoutOrderForm($) || $('form.pmts-select-payment-instrument-form').length > 0) {
+          return { outcome: 'checkout_opened', opened: { pid, html, url: resUrl, $ } };
+        }
+      }
+      return { outcome: 'out_of_stock' };
+    };
+
+    const probeCount = (this.probesByAsin.get(asin) ?? 0) + 1;
+    this.probesByAsin.set(asin, probeCount);
+
+    const knownEligibleOffer = findEligibleAodOffer(product, settings.amazon);
+    const hasIneligibleAodOffers = !knownEligibleOffer &&
+      Array.isArray(product.amazonOffers) &&
+      product.amazonOffers.length > 0 &&
+      product.eligible === false;
+    const mustProbePdpFirst = !knownEligibleOffer && (
+      this.ineligibleBuyBoxByAsin.get(asin) === true ||
+      hasIneligibleAodOffers ||
+      (this.pdpRefreshEvery > 0 && probeCount % this.pdpRefreshEvery === 0)
+    );
+
+    const sid = await readSessionId();
+    let buyResult;
+
+    if (mustProbePdpFirst) {
+      let pdpRes;
+      try {
+        pdpRes = await transport({
+          url: `/dp/${asin}?${onlyAmazon ? 'm=A1ZZFT5FULY4LN&' : ''}th=1&psc=1&_=${Date.now()}`,
+          method: 'GET',
+          timeoutMs: 10000,
+        });
+      } catch (err) {
+        if (err?.name === 'AbortError' || /abort|timed? ?out/i.test(err?.message ?? '')) {
+          return { outcome: 'timeout' };
+        }
+        throw err;
+      }
+      if (pdpRes?.timedOut) return { outcome: 'timeout' };
+      const problem = classifyResponse(pdpRes);
+      if (problem) return { outcome: problem };
+      const $pdp = $load(String(pdpRes.html ?? ''));
+      const freshTok = extractCsrf($pdp);
+      if (freshTok) {
+        this.fallbackCsrf = freshTok;
+        await sessionHandle?.setCsrfToken?.(freshTok);
+      }
+      const hasBuyBtn = $pdp('form#addToCart').first().find('input[name="submit.buy-now"], #buy-now-button').length > 0;
+      if (!hasBuyBtn) {
+        if (!hasIneligibleAodOffers) this.ineligibleBuyBoxByAsin.set(asin, false);
+        return { outcome: 'out_of_stock' };
+      }
+      const pdpForm = extractPdpBuyNowForm($pdp, { quantity, sellerId: onlyAmazon ? 'AMAZON_DIRECT' : null });
+      const pdpPriceCents = extractPdpPriceCents($pdp);
+      if (!pdpForm || (pdpPriceCents !== null && pdpPriceCents > limitCents)) {
+        this.ineligibleBuyBoxByAsin.set(asin, true);
+        return { outcome: 'ineligible_buybox' };
+      }
+      this.ineligibleBuyBoxByAsin.set(asin, false);
+      buyResult = await sendBuyNow(pdpForm.params.toString());
+    } else {
+      let token = '';
+      if (sessionHandle?.getCsrfToken) {
+        token = await sessionHandle.getCsrfToken({ force: false, signal, fallbackAsin: asin });
+      } else if (this.fallbackCsrf) {
+        token = this.fallbackCsrf;
+      } else {
+        const pdpRes = await transport({ url: `/dp/${asin}?_=${Date.now()}`, method: 'GET', timeoutMs: 10000 });
+        const problem = classifyResponse(pdpRes);
+        if (problem) return { outcome: problem };
+        token = extractCsrf($load(String(pdpRes.html ?? '')));
+        if (token) this.fallbackCsrf = token;
+      }
+      const buyParams = buildHotBuyNowParams({
+        asin,
+        qty: quantity,
+        csrf: token,
+        offerId: knownEligibleOffer?.offerId ?? null,
+        sessionId: sid,
+      });
+      buyResult = await sendBuyNow(buyParams.toString());
+    }
+
+    if (buyResult.outcome !== 'checkout_opened') {
+      return buyResult;
+    }
+
+    let opened = buyResult.opened;
+    if (PRIME_INTERSTITIAL_RE.test(opened.html)) {
+      const cleanPid = opened.pid.replace(/^p-/, '');
+      try {
+        await transport({
+          url: `/hp/wlp/pipeline/signups?actionFlowId=WLPAction_CheckoutInterstitialDecline&locationId=UPDP&purchaseId=${encodeURIComponent(cleanPid)}&subscriptionPlanID=None&session-id=${encodeURIComponent(sid)}`,
+          method: 'GET',
+          headers: { accept: '*/*' },
+          timeoutMs: 10000,
+        });
+        const declined = await transport({
+          url: `/checkout/p/${opened.pid}/prime/handler?action=decline&locationId=UPDP&referrer=pip&pipelineType=Chewbacca&CLTCXEnabled=1&delayEnabled=1`,
+          method: 'GET',
+          timeoutMs: 10000,
+        });
+        const problem = classifyResponse(declined);
+        if (problem) {
+          this.warmSession?.scheduleSurgicalCartCleanup?.(asin);
+          return { outcome: problem };
+        }
+        const declinedHtml = String(declined.html ?? '');
+        if (PRIME_INTERSTITIAL_RE.test(declinedHtml)) {
+          this.warmSession?.scheduleSurgicalCartCleanup?.(asin);
+          return { outcome: 'out_of_stock' };
+        }
+        opened = { pid: opened.pid, html: declinedHtml, url: String(declined.url ?? opened.url) };
+      } catch {
+        this.warmSession?.scheduleSurgicalCartCleanup?.(asin);
+        return { outcome: 'out_of_stock' };
+      }
+    }
+
+    const review = parser.review(opened.html);
+    if (review.deliveryBlocker) {
+      this.warmSession?.scheduleSurgicalCartCleanup?.(asin);
+      return { outcome: 'out_of_stock' };
+    }
+    if (review.lineCount === 1) {
+      const wrongSeller = onlyAmazon && review.seller && !/^amazon\.com\.br$/i.test(review.seller);
+      const overLimit = Number.isSafeInteger(review.subtotalCents) && review.subtotalCents > limitCents * quantity;
+      if (wrongSeller || overLimit) {
+        this.ineligibleBuyBoxByAsin.set(asin, true);
+        this.warmSession?.scheduleSurgicalCartCleanup?.(asin);
+        return { outcome: 'ineligible_buybox' };
+      }
+    }
+
+    if (this.isPurchaseBusy?.()) {
+      this.warmSession?.scheduleSurgicalCartCleanup?.(asin);
+      return { outcome: 'busy' };
+    }
+
+    const derivedUnitCents = Number.isSafeInteger(review.subtotalCents) && review.subtotalCents > 0 && review.subtotalCents % quantity === 0
+      ? review.subtotalCents / quantity
+      : (knownEligibleOffer?.precoNormalCentavos ?? null);
+
+    const priorityItem = {
+      productId: product.id,
+      itemId: asin,
+      name: product.title || product.name || asin,
+      offerId: knownEligibleOffer?.offerId ?? null,
+      sellerId: onlyAmazon ? 'AMAZON_DIRECT' : (knownEligibleOffer?.sellerId ?? review.sellerId ?? 'ANY'),
+      seller: onlyAmazon ? 'Amazon.com.br' : (review.seller || knownEligibleOffer?.vendedor || 'Amazon'),
+      shippedBy: onlyAmazon ? 'Amazon.com.br' : (knownEligibleOffer?.enviadoPor || 'Amazon'),
+      quantity,
+      requestedQuantity: quantity,
+      limitCents,
+      unitCents: derivedUnitCents,
+    };
+
+    await this.onCheckoutOpened?.({
+      product,
+      item: priorityItem,
+      preOpenedCheckout: { pid: opened.pid, html: opened.html, url: opened.url },
+    });
+
+    return { outcome: 'handoff', item: priorityItem };
+  }
+}

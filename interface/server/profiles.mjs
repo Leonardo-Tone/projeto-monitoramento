@@ -234,7 +234,7 @@ export function profileFetch(page,{timeoutMs=12000,ErrorClass=Error,onHtml=null,
       page.evaluate(async({url,timeoutMs})=>{
         const controller=new AbortController();const timer=setTimeout(()=>controller.abort(),timeoutMs);
         try {
-          const response=await fetch(url,{credentials:'same-origin',redirect:'follow',signal:controller.signal,headers:{Accept:'text/html, */*','Accept-Language':'pt-BR,pt;q=0.9'}});
+          const response=await fetch(url,{credentials:'same-origin',cache:'no-store',redirect:'follow',signal:controller.signal,headers:{Accept:'text/html, */*','Accept-Language':'pt-BR,pt;q=0.9','Cache-Control':'no-cache'}});
           const html=[200,403,429,503].includes(response.status)?await response.text():'';
           return {status:response.status,url:response.url,html};
         } finally {clearTimeout(timer);}

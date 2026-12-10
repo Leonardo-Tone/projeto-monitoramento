@@ -27,6 +27,8 @@ export function productIdentity(value, store) {
   return {code:item,catalog,type:'catalogo',url:u.href};
 }
 
+export const MAX_AMAZON_PRIORITY_PRODUCTS = 2;
+
 export function productInput(input, existing = null) {
   if (!input || (input.store !== undefined && !['amazon','ml'].includes(input.store))) throw new Error('Informe uma plataforma válida.');
   const rawName=input.name??'';
@@ -38,13 +40,14 @@ export function productInput(input, existing = null) {
   const store=identity.type==='amazon'?'amazon':'ml';
   const target=input.target??null;
   if(target!==null&&(!Number.isFinite(target)||target<=0||target>99999999.99)) throw new Error('Preço limite inválido.');
-  for(const key of ['alert','auto']) if(input[key]!==undefined&&typeof input[key]!=='boolean') throw new Error('Regra inválida.');
+  for(const key of ['alert','auto','priority']) if(input[key]!==undefined&&typeof input[key]!=='boolean') throw new Error('Regra inválida.');
   const expectedSellerId=input.expectedSellerId||null;
   const quantity=input.quantity??existing?.quantity??1;
   if(!Number.isInteger(quantity)||quantity<1||quantity>100)throw new Error('Quantidade deve ficar entre 1 e 100.');
   if(expectedSellerId!==null&&(typeof expectedSellerId!=='string'||!/^\d{1,20}$/.test(expectedSellerId))) throw new Error('O ID do vendedor deve conter apenas números.');
   const rawNotifLevel=input.notificationLevel??existing?.notificationLevel;
   if(rawNotifLevel!==undefined&&rawNotifLevel!==null&&!['inherit','normal','persistent','strong','extreme'].includes(rawNotifLevel)) throw new Error('Nível de notificação inválido.');
+  const priority = store === 'amazon' ? Boolean(input.priority ?? existing?.priority ?? false) : false;
   return {
     ...(existing??{}),id:existing?.id??randomUUID(),store,name,...identity,catalog:identity.catalog??null,
     expectedSellerId:store==='ml'?expectedSellerId:null,
@@ -52,6 +55,7 @@ export function productInput(input, existing = null) {
     quantity,
     alert:input.alert??existing?.alert??false,
     auto:input.auto??existing?.auto??false,
+    priority,
     ...(rawNotifLevel?{notificationLevel:rawNotifLevel}:{}),
     price:existing?.price??null,available:existing?.available??null,
     seller:existing?.seller??'Não informado',delivery:existing?.delivery??'Não informado',

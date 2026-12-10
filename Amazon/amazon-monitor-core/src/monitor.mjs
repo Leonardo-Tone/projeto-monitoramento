@@ -244,7 +244,7 @@ export class Monitor extends EventEmitter {
         const resolverIntervaloMs = () => {
             if (typeof this.getIntervalMs === "function") {
                 const raw = Number(this.getIntervalMs());
-                if (Number.isFinite(raw) && raw >= 10_000 && raw <= 120_000) return Math.round(raw);
+                if (Number.isFinite(raw) && raw >= 1_000 && raw <= 86_400_000) return Math.round(raw);
             }
             return this.config.intervalSeconds * 1000;
         };

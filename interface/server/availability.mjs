@@ -3,7 +3,7 @@ export const reputationLevels=['1_red','2_orange','3_yellow','4_light_green','5_
 export const reputationMedals=['silver','gold','platinum'];
 export const notificationLevels=['normal','persistent','strong','extreme'];
 export const defaults=()=>({amazon:{onlyAmazon:false,purchase:purchaseDefaults()},ml:{requireReputation:false,minReputation:'5_green',requireLeader:false,minLeader:'silver',matchMode:'all',purchase:purchaseDefaults()}});
-export function validateSettings(input) {
+export function validateSettings(input,{isAdmin=true}={}) {
   if(!input||Object.keys(input).some(k=>!['amazon','ml','monitoring','notifications'].includes(k)))throw new Error('Configuração inválida.');
   const amazon=input.amazon,raw=input.ml;
   const ml=raw?{...raw,requireLeader:raw.requireLeader??false,minLeader:raw.minLeader??'silver',matchMode:raw.matchMode??'all'}:null;
@@ -17,7 +17,11 @@ export function validateSettings(input) {
   if(input.monitoring!==undefined){
     if(!input.monitoring||typeof input.monitoring!=='object'||Array.isArray(input.monitoring))throw new Error('Configuração de monitoramento inválida.');
     const interval=Number(input.monitoring.intervalSeconds??30);
-    if(!Number.isInteger(interval)||interval<15||interval>120)throw new Error('O intervalo de monitoramento deve ficar entre 15 e 120 segundos.');
+    if(isAdmin){
+      if(!Number.isInteger(interval)||interval<1||interval>86400)throw new Error('O intervalo de monitoramento deve ser um número inteiro a partir de 1 segundo.');
+    }else if(!Number.isInteger(interval)||interval<15||interval>120){
+      throw new Error('O intervalo de monitoramento deve ficar entre 15 e 120 segundos.');
+    }
     validated.monitoring={intervalSeconds:interval};
   }
   if(input.notifications!==undefined){

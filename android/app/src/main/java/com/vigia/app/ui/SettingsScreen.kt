@@ -160,8 +160,15 @@ fun SettingsScreen(
     var mlMaxShipText by remember(state.settings.ml.purchase.maxShippingCents) {
         mutableStateOf(formatCentsInput(state.settings.ml.purchase.maxShippingCents))
     }
-    var intervalSlider by remember(state.monitoring.intervalSeconds) {
-        mutableFloatStateOf(state.monitoring.intervalSeconds.coerceIn(15, 120).toFloat())
+    val isAdmin = state.user?.role == "admin"
+    var intervalSlider by remember(state.monitoring.intervalSeconds, isAdmin) {
+        mutableFloatStateOf(
+            if (isAdmin) {
+                state.monitoring.intervalSeconds.coerceIn(1, 120).toFloat()
+            } else {
+                state.monitoring.intervalSeconds.coerceIn(15, 120).toFloat()
+            },
+        )
     }
     var pendingTestLevel by remember { mutableStateOf<String?>(null) }
     var selectedTestDelaySec by remember { mutableIntStateOf(5) }
@@ -264,15 +271,19 @@ fun SettingsScreen(
                             Text("Intervalo de monitoramento (Multi-PC)", fontWeight = FontWeight.SemiBold, color = colors.ink)
                             Spacer(Modifier.height(4.dp))
                             Text(
-                                text = "${intervalSlider.roundToInt()} segundos por computador (mínimo 15 s · máximo 2 min)",
+                                text = if (isAdmin) {
+                                    "${intervalSlider.roundToInt()} segundos por computador (mínimo 1 s · admin)"
+                                } else {
+                                    "${intervalSlider.roundToInt()} segundos por computador (mínimo 15 s · máximo 2 min)"
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colors.secondary,
                             )
                             Slider(
                                 value = intervalSlider,
                                 onValueChange = { intervalSlider = it },
-                                valueRange = 15f..120f,
-                                steps = 20,
+                                valueRange = if (isAdmin) 1f..120f else 15f..120f,
+                                steps = if (isAdmin) 118 else 20,
                                 colors = SliderDefaults.colors(
                                     thumbColor = colors.accentFill,
                                     activeTrackColor = colors.accentFill,

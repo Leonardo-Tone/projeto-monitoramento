@@ -295,6 +295,7 @@ export async function runAmazonHybridPurchase({
   reviewOnly = false,
   headlessMode = process.env.VIGIA_AMAZON_TESTE_HEADLESS,
   httpClient = null,
+  preOpenedCheckout = null,
   hotHammer = 3,
   hotWindowMs = 1500,
   hotGapMs = 150,
@@ -452,48 +453,59 @@ export async function runAmazonHybridPurchase({
       return null;
     };
 
-    // Estágio 1: Buy Now direto com offerId + HOT_HAMMER
-    await setStage('CHECKOUT', 'Abrindo checkout rápido da Amazon.');
-    let token = await ensureCsrf(false);
+    // Estágio 1: Buy Now direto com offerId + HOT_HAMMER (ou reutiliza checkout já aberto pelo modo Prioridade)
     const sid = await readSessionId();
-    let buyParams = buildHotBuyNowParams({
-      asin: item.itemId,
-      qty: item.quantity,
-      csrf: token,
-      offerId: item.offerId ?? null,
-      sessionId: sid,
-    });
-    let opened = await hammerBuyNow(buyParams.toString());
+    let token = '';
+    let opened = null;
+    if (preOpenedCheckout?.pid && preOpenedCheckout?.html) {
+      await setStage('CHECKOUT', 'Validando checkout aberto pelo modo Prioridade.');
+      const $pre = $load(preOpenedCheckout.html);
+      const preUrl = String(preOpenedCheckout.url || '');
+      if (page) snapshots.set(page, { html: preOpenedCheckout.html, url: preUrl, status: 200 });
+      opened = { pid: preOpenedCheckout.pid, $: $pre, html: preOpenedCheckout.html, url: preUrl };
+      token = extractCsrf($pre) || await ensureCsrf(false).catch(() => '');
+    } else {
+      await setStage('CHECKOUT', 'Abrindo checkout rápido da Amazon.');
+      token = await ensureCsrf(false);
+      let buyParams = buildHotBuyNowParams({
+        asin: item.itemId,
+        qty: item.quantity,
+        csrf: token,
+        offerId: item.offerId ?? null,
+        sessionId: sid,
+      });
+      opened = await hammerBuyNow(buyParams.toString());
 
-    // Se o token caiu (400/403) ou não abriu direto (ex.: token velho ou offerId expirado), tenta 1 leitura da PDP
-    if (!opened || opened.tokenInvalid) {
-      const prevToken = token;
-      const wasTokenInvalid = Boolean(opened?.tokenInvalid);
-      if (wasTokenInvalid) {
-        sessionHandle?.dropCsrfToken?.();
-        cachedCsrf = null;
-      }
-      const pdp = await request(`/dp/${item.itemId}?th=1&psc=1&_=${Date.now()}`);
-      const $pdp = $load(pdp.html);
-      const pdpForm = extractPdpBuyNowForm($pdp, item);
-      const freshToken = pdpForm?.csrf || extractCsrf($pdp);
-      if (freshToken) {
-        token = freshToken;
-        cachedCsrf = freshToken;
-        await sessionHandle?.setCsrfToken?.(freshToken);
-      }
-      if (item.offerId && freshToken && (wasTokenInvalid || freshToken !== prevToken)) {
-        buyParams = buildHotBuyNowParams({
-          asin: item.itemId,
-          qty: item.quantity,
-          csrf: freshToken,
-          offerId: item.offerId,
-          sessionId: sid,
-        });
-        opened = await hammerBuyNow(buyParams.toString());
-      }
-      if ((!opened || opened.tokenInvalid) && pdpForm?.params) {
-        opened = await hammerBuyNow(pdpForm.params.toString());
+      // Se o token caiu (400/403) ou não abriu direto (ex.: token velho ou offerId expirado), tenta 1 leitura da PDP
+      if (!opened || opened.tokenInvalid) {
+        const prevToken = token;
+        const wasTokenInvalid = Boolean(opened?.tokenInvalid);
+        if (wasTokenInvalid) {
+          sessionHandle?.dropCsrfToken?.();
+          cachedCsrf = null;
+        }
+        const pdp = await request(`/dp/${item.itemId}?th=1&psc=1&_=${Date.now()}`);
+        const $pdp = $load(pdp.html);
+        const pdpForm = extractPdpBuyNowForm($pdp, item);
+        const freshToken = pdpForm?.csrf || extractCsrf($pdp);
+        if (freshToken) {
+          token = freshToken;
+          cachedCsrf = freshToken;
+          await sessionHandle?.setCsrfToken?.(freshToken);
+        }
+        if (item.offerId && freshToken && (wasTokenInvalid || freshToken !== prevToken)) {
+          buyParams = buildHotBuyNowParams({
+            asin: item.itemId,
+            qty: item.quantity,
+            csrf: freshToken,
+            offerId: item.offerId,
+            sessionId: sid,
+          });
+          opened = await hammerBuyNow(buyParams.toString());
+        }
+        if ((!opened || opened.tokenInvalid) && pdpForm?.params) {
+          opened = await hammerBuyNow(pdpForm.params.toString());
+        }
       }
     }
 
@@ -616,6 +628,11 @@ export async function runAmazonHybridPurchase({
 
     // Estágio 4: Barreira Contábil Inviolável Vigia
     const economics = validateAmazonReview(currentReview, item, reviewRules);
+    const resolvedItem = {
+      ...item,
+      unitCents: Number.isSafeInteger(item.unitCents) ? item.unitCents : Math.round(economics.subtotalCents / item.quantity),
+      seller: item.seller || currentReview.seller || 'Amazon.com.br',
+    };
     if (stopAtReview) {
       const msg = isCard
         ? 'Teste headless concluído: revisão rápida com cartão validada. Pedido não confirmado.'
@@ -632,7 +649,7 @@ export async function runAmazonHybridPurchase({
     await setStage(
       'FINALIZING',
       isCard ? 'Confirmando o pedido com cartão da Amazon uma única vez.' : 'Confirmando o pedido Pix da Amazon uma única vez.',
-      { ...economics, items: [item] }
+      { ...economics, items: [resolvedItem] }
     );
 
     const placeBody = new URLSearchParams({ 'anti-csrftoken-a2z': orderForm.csrf });
@@ -680,7 +697,7 @@ export async function runAmazonHybridPurchase({
       const refs = [...new Set([...urlRefs, ...(thankYou.orderIds ?? []), ...(/^\d{3}-\d{7}-\d{7}$/.test(pidRef) ? [pidRef] : [])])];
       return {
         ...economics,
-        items: [item],
+        items: [resolvedItem],
         payment: 'credit_card',
         paid: true,
         orderReferences: refs,
@@ -728,7 +745,7 @@ export async function runAmazonHybridPurchase({
     return {
       ...pix,
       ...economics,
-      items: [item],
+      items: [resolvedItem],
       payment: 'pix',
       paid: false,
       orderReferences: [...new Set([...urlRefs, ...(/^\d{3}-\d{7}-\d{7}$/.test(pidRef) ? [pidRef] : [])])],
@@ -760,3 +777,13 @@ export async function runAmazonHybridPurchase({
     }
   }
 }
+
+export {
+  buildHotBuyNowParams,
+  extractCsrf,
+  extractPid,
+  extractPdpBuyNowForm,
+  findCheckoutOrderForm,
+  createPageHttpClient,
+  PRIME_INTERSTITIAL_RE,
+};

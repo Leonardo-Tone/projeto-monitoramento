@@ -56,7 +56,7 @@ export class PurchaseManager {
   state(){return {busy:Boolean(this.task),error:this.failure??null,orders:this.registry.purchaseOrders.slice(-50)};}
   disarmProducts(order){
     const ids=new Set(order.items.map(item=>item.productId));const disarmedIds=[];
-    for(const product of this.getProducts())if(ids.has(product.id)&&product.auto){product.auto=false;disarmedIds.push(product.id);}
+    for(const product of this.getProducts())if(ids.has(product.id)&&(product.auto||product.priority)){product.auto=false;product.priority=false;disarmedIds.push(product.id);}
     return disarmedIds;
   }
   async cycle(store,{ids=[],ok=true,terminal=false,products}={}) {
@@ -88,7 +88,16 @@ export class PurchaseManager {
     if(!items.length)return;
     return this.startPurchase('amazon',items,settings);
   }
-  async startPurchase(platform,items,settings){
+  async triggerPriorityAmazonCheckout({product,item,preOpenedCheckout}){
+    const settings=structuredClone(this.getSettings());
+    if(this.failure||this.paused||this.task||!product||!item||product.store!=='amazon'||!settings.amazon?.purchase?.enabled)return;
+    const blockedOrders=this.registry.purchaseOrders.filter(o=>!['CANCELLED','CLOSED'].includes(o.status));
+    const blockedIds=new Set(blockedOrders.flatMap(o=>o.items.map(i=>i.productId)));
+    const blockedAsins=new Set(blockedOrders.filter(o=>o.store==='amazon').flatMap(o=>o.items.map(i=>i.itemId)));
+    if(blockedIds.has(product.id)||blockedAsins.has(product.code))return;
+    return this.startPurchase('amazon',[item],settings,{preOpenedCheckout});
+  }
+  async startPurchase(platform,items,settings,{preOpenedCheckout=null}={}){
     if(this.isPurchaseProfileOpen()){await this.notify({id:randomUUID(),title:'Vigia · perfil de compra em uso',message:'Encerre a preparação do perfil Compra para permitir a compra automática.'});return;}
     const activeClaims=[];
     if(typeof this.claimPurchase==='function'){
@@ -155,6 +164,7 @@ export class PurchaseManager {
               result=await this.amazonRunner({
                 order:structuredClone(order),settings,projectRoot:this.projectRoot,dataDirectory:this.dataDirectory,
                 signal:this.controller.signal,stage,warmSession:this.amazonWarmSession,notify:notice=>this.notify(notice),
+                preOpenedCheckout:attempt===1?preOpenedCheckout:null,
               });
               break;
             }catch(attemptError){
@@ -249,8 +259,10 @@ export class PurchaseManager {
     if(this.task)throw new Error('Aguarde a compra em andamento.');
     const order=this.registry.purchaseOrders.find(o=>o.id===id);if(!order)throw new Error('Pedido não encontrado.');
     if(order.status==='FINALIZING')throw new Error('Pedido em finalização.');
-    const disarmed=this.disarmProducts(order);
-    order.status='CLOSED';order.message='Revisado pelo usuário. Compra automática desativada nestes produtos.';order.updatedAt=new Date().toISOString();await this.save(this.registry);
+    const succeeded=['PIX_PENDING','CARD_PAID'].includes(order.status);
+    const disarmed=succeeded?this.disarmProducts(order):[];
+    if(succeeded&&disarmed.length)order.autoDisabledAt??=new Date().toISOString();
+    order.status='CLOSED';order.message=succeeded?'Revisado pelo usuário. Compra automática desativada nestes produtos.':'Tentativa arquivada pelo usuário. Compra automática mantida.';order.updatedAt=new Date().toISOString();await this.save(this.registry);
     if(disarmed.length)await Promise.resolve(this.onProductsDisarmed?.(disarmed)).catch(()=>{});
   }
 }

@@ -12,8 +12,8 @@ export function validarConfig(config) {
     }
 
     if (!Number.isInteger(config.intervalSeconds) ||
-        config.intervalSeconds < 10 || config.intervalSeconds > 120) {
-        throw new Error("intervalSeconds deve ser um inteiro entre 10 e 120");
+        config.intervalSeconds < 1 || config.intervalSeconds > 86400) {
+        throw new Error("intervalSeconds deve ser um inteiro entre 1 e 86400");
     }
 
     if (!Number.isInteger(config.maxConcurrency) ||

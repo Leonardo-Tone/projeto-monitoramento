@@ -146,9 +146,10 @@ test('Android QR pairing flow: guard before pairing, user mismatch rejection, re
   }
 });
 
-test('Multi-PC monitoring control, interval bounds (15-120s), stagger offsets, optimistic concurrency, and SSE events', async () => {
+test('Multi-PC monitoring control, interval bounds (admin unrestricted >=1s, user 15-120s), stagger offsets, optimistic concurrency, and SSE events', async () => {
+  let profile = { googleSub: 'sub-multi', email: 'admin@gmail.com', name: 'Admin', picture: '' };
   const { app, baseUrl } = await startTestVps({
-    oauthExchange: async () => ({ googleSub: 'sub-multi', email: 'admin@gmail.com', name: 'Admin', picture: '' }),
+    oauthExchange: async () => profile,
   });
 
   try {
@@ -179,17 +180,47 @@ test('Multi-PC monitoring control, interval bounds (15-120s), stagger offsets, o
       assert.equal(hb.status, 200);
     }
 
-    // Valida limites do intervalo (<15 e >120 rejeitados)
-    const tooFast = await fetch(`${baseUrl}/api/monitoring/control`, {
+    // Admin pode configurar 1 segundo, mas <1s é rejeitado
+    const zeroSec = await fetch(`${baseUrl}/api/monitoring/control`, {
       method: 'POST',
       headers: pcHeaders,
-      body: JSON.stringify({ action: 'start', intervalSeconds: 10 }),
+      body: JSON.stringify({ action: 'start', intervalSeconds: 0 }),
+    });
+    assert.equal(zeroSec.status, 400);
+
+    const adminOneSec = await fetch(`${baseUrl}/api/monitoring/control`, {
+      method: 'POST',
+      headers: pcHeaders,
+      body: JSON.stringify({ action: 'start', intervalSeconds: 1 }),
+    });
+    assert.equal(adminOneSec.status, 200);
+    assert.equal((await adminOneSec.json()).intervalSeconds, 1);
+
+    // Usuário comum (role='user') continua restrito a 15-120s
+    await fetch(`${baseUrl}/api/admin/allowlist`, {
+      method: 'POST',
+      headers: pcHeaders,
+      body: JSON.stringify({ email: 'comum@gmail.com', role: 'user' }),
+    });
+    profile = { googleSub: 'sub-user', email: 'comum@gmail.com', name: 'Comum', picture: '' };
+    const userPc = await loginAs(baseUrl, { deviceLabel: 'PC-Comum', deviceType: 'desktop' });
+    const userHeaders = { Authorization: `Bearer ${userPc.sessionToken}`, 'Content-Type': 'application/json' };
+    await fetch(`${baseUrl}/api/pcs/heartbeat`, {
+      method: 'POST',
+      headers: userHeaders,
+      body: JSON.stringify({ pcId: 'pc-user', name: 'PC Comum', appVersion: '0.12.0' }),
+    });
+
+    const tooFast = await fetch(`${baseUrl}/api/monitoring/control`, {
+      method: 'POST',
+      headers: userHeaders,
+      body: JSON.stringify({ action: 'start', intervalSeconds: 1 }),
     });
     assert.equal(tooFast.status, 400);
 
     const tooSlow = await fetch(`${baseUrl}/api/monitoring/control`, {
       method: 'POST',
-      headers: pcHeaders,
+      headers: userHeaders,
       body: JSON.stringify({ action: 'start', intervalSeconds: 180 }),
     });
     assert.equal(tooSlow.status, 400);

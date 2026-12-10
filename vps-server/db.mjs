@@ -112,7 +112,7 @@ export function openDatabase(dbPath) {
     CREATE TABLE IF NOT EXISTS monitoring_state (
       user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
       running INTEGER NOT NULL DEFAULT 0,
-      interval_seconds INTEGER NOT NULL DEFAULT 30 CHECK (interval_seconds >= 15 AND interval_seconds <= 120),
+      interval_seconds INTEGER NOT NULL DEFAULT 30 CHECK (interval_seconds >= 1),
       epoch_ms INTEGER NOT NULL DEFAULT 0,
       updated_at TEXT NOT NULL,
       updated_by TEXT NOT NULL DEFAULT ''
@@ -217,6 +217,30 @@ export function openDatabase(dbPath) {
   try {
     db.exec("ALTER TABLE pc_devices ADD COLUMN shops_status_json TEXT NOT NULL DEFAULT '{}'");
   } catch {}
+  const msTableSql = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'monitoring_state'").get()?.sql ?? '';
+  if (msTableSql.includes('interval_seconds >= 15')) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.exec(`
+        CREATE TABLE monitoring_state_new (
+          user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+          running INTEGER NOT NULL DEFAULT 0,
+          interval_seconds INTEGER NOT NULL DEFAULT 30 CHECK (interval_seconds >= 1),
+          epoch_ms INTEGER NOT NULL DEFAULT 0,
+          updated_at TEXT NOT NULL,
+          updated_by TEXT NOT NULL DEFAULT ''
+        );
+        INSERT INTO monitoring_state_new (user_id, running, interval_seconds, epoch_ms, updated_at, updated_by)
+        SELECT user_id, running, interval_seconds, epoch_ms, updated_at, updated_by FROM monitoring_state;
+        DROP TABLE monitoring_state;
+        ALTER TABLE monitoring_state_new RENAME TO monitoring_state;
+        COMMIT;
+      `);
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw err;
+    }
+  }
 
   const nowIso = () => new Date().toISOString();
 
@@ -660,13 +684,19 @@ export function openDatabase(dbPath) {
       };
     },
 
-    setMonitoringState(userId, { running, intervalSeconds, updatedBy = '' } = {}) {
+    setMonitoringState(userId, { running, intervalSeconds, updatedBy = '', role = null } = {}) {
       const current = this.getMonitoringStateRow(userId);
       const nextRunning = typeof running === 'boolean' ? running : current.running;
       let nextInterval = current.intervalSeconds;
       if (intervalSeconds !== undefined && intervalSeconds !== null) {
         const parsed = Number(intervalSeconds);
-        if (!Number.isInteger(parsed) || parsed < 15 || parsed > 120) {
+        const effectiveRole = role ?? this.getUserById(userId)?.role ?? 'user';
+        const isAdmin = effectiveRole === 'admin';
+        if (isAdmin) {
+          if (!Number.isInteger(parsed) || parsed < 1 || parsed > 86400) {
+            throw new Error('O intervalo de monitoramento deve ser um número inteiro a partir de 1 segundo.');
+          }
+        } else if (!Number.isInteger(parsed) || parsed < 15 || parsed > 120) {
           throw new Error('O intervalo de monitoramento deve ser um número inteiro entre 15 e 120 segundos.');
         }
         nextInterval = parsed;

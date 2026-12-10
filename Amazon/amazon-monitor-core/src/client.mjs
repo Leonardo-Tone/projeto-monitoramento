@@ -14,6 +14,8 @@ export class AodError extends Error {
 export function urlAod(asin) {
     const url = new URL("https://www.amazon.com.br/gp/product/ajax/aodAjaxMain/");
     url.searchParams.set("asin", asin);
+    url.searchParams.set("pc", "dp");
+    url.searchParams.set("_", String(Date.now()));
     return url.toString();
 }
 
@@ -25,7 +27,9 @@ export async function consultarAod(asin, { timeoutMs = 12000, fetchImpl = fetch 
         resposta = await fetchImpl(urlAod(asin), {
             headers: {
                 Accept: "text/html, */*",
-                "Accept-Language": "pt-BR,pt;q=0.9"
+                "Accept-Language": "pt-BR,pt;q=0.9",
+                "Cache-Control": "no-cache",
+                Pragma: "no-cache"
             },
             signal: AbortSignal.timeout(timeoutMs)
         });

@@ -66,6 +66,7 @@ data class ProductItem(
     val quantity: Int = 1,
     val alert: Boolean = false,
     val auto: Boolean = false,
+    val priority: Boolean = false,
     val expectedSellerId: String? = null,
     val notificationLevel: String = "inherit",
 )

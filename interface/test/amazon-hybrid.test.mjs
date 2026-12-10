@@ -11,6 +11,8 @@ import {
   AmazonTransientPurchaseError,
 } from '../server/amazon-fast-purchase.mjs';
 import { saveAmazonFailureHtml } from '../server/amazon-diagnostics.mjs';
+import { AmazonPriorityWatcher } from '../server/amazon-priority-watcher.mjs';
+import { MAX_AMAZON_PRIORITY_PRODUCTS } from '../server/model.mjs';
 import { AmazonWarmSession } from '../server/amazon-warm-session.mjs';
 import {
   PurchaseManager,
@@ -932,4 +934,229 @@ test('PurchaseManager refreshes item offerId from live products between Amazon r
 
   assert.deepEqual(seenOfferIds, ['oid-1', 'oid-2']);
   assert.equal(registry.purchaseOrders[0].status, 'PIX_PENDING');
+});
+
+test('Priority mode enforces MAX_AMAZON_PRIORITY_PRODUCTS (2), Amazon-only/target rules, and disarms on success', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'vigia-prio-rules-'));
+  const registry = { schemaVersion: 1, products: [], purchaseOrders: [] };
+  const service = new MonitoringService({
+    registry,
+    save: async () => {},
+    projectRoot,
+    dataDirectory: dir,
+    notifier: async () => {},
+  });
+  try {
+    await service.add({ url: 'https://www.amazon.com.br/dp/B000000001', target: 100, priority: true });
+    await service.add({ url: 'https://www.amazon.com.br/dp/B000000002', target: 150 });
+    await service.add({ url: 'https://www.amazon.com.br/dp/B000000003', target: 200 });
+    await service.add({ url: 'https://produto.mercadolivre.com.br/MLB-1001-_JM', target: 100 });
+
+    const [p1, p2, p3, ml] = registry.products;
+    assert.equal(p1.priority, true);
+    assert.equal(p1.auto, true);
+
+    await service.edit(p2.id, { priority: true });
+    assert.equal(p2.priority, true);
+    assert.equal(p2.auto, true);
+
+    await assert.rejects(
+      () => service.edit(p3.id, { priority: true }),
+      new RegExp(`limite.*Prioridade.*${MAX_AMAZON_PRIORITY_PRODUCTS}`, 'i')
+    );
+    await assert.rejects(
+      () => service.edit(ml.id, { priority: true }),
+      /apenas para produtos da Amazon/i
+    );
+    await assert.rejects(
+      () => service.add({ url: 'https://www.amazon.com.br/dp/B000000004', priority: true }),
+      /preço limite/i
+    );
+
+    await service.edit(p1.id, { auto: false });
+    const updatedP1 = registry.products.find(x => x.id === p1.id);
+    assert.equal(updatedP1.auto, false);
+    assert.equal(updatedP1.priority, false);
+
+    // Desarme automático após compra bem-sucedida desativa auto e priority
+    const disarmed = service.purchases.disarmProducts({ items: [{ productId: p2.id }] });
+    const updatedP2 = registry.products.find(x => x.id === p2.id);
+    assert.deepEqual(disarmed, [p2.id]);
+    assert.equal(updatedP2.auto, false);
+    assert.equal(updatedP2.priority, false);
+  } finally {
+    await service.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('AmazonPriorityWatcher polls Buy Now directly (1-hop), hands pre-opened checkout to PurchaseManager, and finishes PIX_PENDING', async () => {
+  const settings = defaults();
+  settings.amazon.purchase.enabled = true;
+  settings.amazon.purchase.paymentMethod = 'pix';
+
+  const prod = {
+    id: 'amz-prio-1',
+    store: 'amazon',
+    code: item.itemId,
+    url: `https://www.amazon.com.br/dp/${item.itemId}`,
+    name: 'Produto Prioridade',
+    auto: true,
+    priority: true,
+    target: 150,
+    quantity: 1,
+    amazonOffers: [],
+  };
+  const registry = { schemaVersion: 1, products: [prod], purchaseOrders: [], settings };
+  const pixPortalHtml = '<h2 data-testid="heading">Total a pagar: R$ 139,99</h2><svg data-testid="qr-code"></svg><div data-testid="Upx-Prepare-PrimaryButton"><button>Copiar código</button></div>';
+  const warmSession = makeMockWarmSession({ pixHtml: pixPortalHtml });
+
+  let buyNowHits = 0;
+  let placeOrderHits = 0;
+  const spc139 = buildSpcHtml({ paymentText: 'Pagando com Pix', totalText: 'R$ 139,99', consistencyToken: 'cons-prio-1' }).replaceAll('149,99', '139,99');
+
+  const httpClient = async ({ url, body }) => {
+    if (url === '/checkout/entry/buynow') {
+      buyNowHits++;
+      const parsed = new URLSearchParams(String(body ?? ''));
+      assert.equal(parsed.get('ASIN'), item.itemId);
+      assert.equal(parsed.get('anti-csrftoken-a2z'), 'csrf-cached-1');
+      if (buyNowHits === 1) {
+        return { status: 200, url: 'https://www.amazon.com.br/checkout/entry/buynow', html: '<div></div>' };
+      }
+      return {
+        status: 200,
+        url: 'https://www.amazon.com.br/checkout/p/p-701-1234567-1234567/spc',
+        html: spc139,
+      };
+    }
+    if (url.includes('/place-order')) {
+      placeOrderHits++;
+      return {
+        status: 200,
+        url: 'https://www.amazon.com.br/payments-portal/pix?purchaseId=701-1234567-1234567',
+        html: pixPortalHtml,
+      };
+    }
+    throw new Error(`URL inesperada: ${url}`);
+  };
+
+  const manager = new PurchaseManager({
+    registry,
+    save: async () => {},
+    projectRoot,
+    dataDirectory: 'test',
+    getSettings: () => settings,
+    getProducts: () => registry.products,
+    getExpectedStores: () => ['amazon'],
+    isPurchaseProfileOpen: () => false,
+    notify: async () => {},
+    amazonWarmSession: warmSession,
+    amazonRunner: (opts) => runAmazonHybridPurchase({ ...opts, httpClient, hotGapMs: 0 }),
+  });
+  manager.resetCycles();
+
+  const watcher = new AmazonPriorityWatcher({
+    projectRoot,
+    warmSession,
+    getSettings: () => settings,
+    getProducts: () => registry.products,
+    getOrders: () => registry.purchaseOrders,
+    isAmazonRunning: () => true,
+    isPurchaseBusy: () => manager.state().busy,
+    isPurchaseProfileOpen: () => false,
+    onCheckoutOpened: ({ product, item: priorityItem, preOpenedCheckout }) =>
+      manager.triggerPriorityAmazonCheckout({ product, item: priorityItem, preOpenedCheckout }),
+    httpClient,
+  });
+
+  const tick1 = await watcher.probeOnce(prod);
+  assert.equal(tick1.outcome, 'out_of_stock');
+  assert.equal(registry.purchaseOrders.length, 0);
+
+  const tick2 = await watcher.probeOnce(prod);
+  assert.equal(tick2.outcome, 'handoff');
+  await manager.task;
+
+  assert.equal(buyNowHits, 2);
+  assert.equal(placeOrderHits, 1);
+  assert.equal(registry.purchaseOrders.length, 1);
+  assert.equal(registry.purchaseOrders[0].status, 'PIX_PENDING');
+  assert.equal(registry.purchaseOrders[0].totalCents, 13999);
+  assert.equal(prod.auto, false);
+  assert.equal(prod.priority, false);
+});
+
+test('AmazonPriorityWatcher rejects third-party BuyBox checkout without creating BLOCKED order and switches to PDP check', async () => {
+  const settings = defaults();
+  settings.amazon.onlyAmazon = true;
+  settings.amazon.purchase.enabled = true;
+
+  const prod = {
+    id: 'amz-prio-3p',
+    store: 'amazon',
+    code: item.itemId,
+    url: `https://www.amazon.com.br/dp/${item.itemId}`,
+    name: 'Ditto 30 Anos',
+    auto: true,
+    priority: true,
+    target: 315,
+    quantity: 1,
+    amazonOffers: [],
+  };
+  const warmSession = makeMockWarmSession();
+  let handoffs = 0;
+  const visitedUrls = [];
+
+  const thirdPartySpc = buildSpcHtml({ paymentText: 'Pagando com Pix', totalText: 'R$ 498,00' })
+    .replace('Vendido por Amazon.com.br', 'Vendido por Level X TCG')
+    .replaceAll('149,99', '498,00');
+
+  const httpClient = async ({ url }) => {
+    visitedUrls.push(url);
+    if (url === '/checkout/entry/buynow') {
+      return {
+        status: 200,
+        url: 'https://www.amazon.com.br/checkout/p/p-701-5555555-5555555/spc',
+        html: thirdPartySpc,
+      };
+    }
+    if (url.startsWith(`/dp/${item.itemId}`)) {
+      assert.ok(url.includes('m=A1ZZFT5FULY4LN'));
+      return {
+        status: 200,
+        url: `https://www.amazon.com.br/dp/${item.itemId}`,
+        html: `
+          <meta name="anti-csrftoken-a2z" content="fresh-pdp-csrf">
+          <div id="merchant-info">Vendido por <a href="/sp?seller=A3CU2G2E0FYTMN">Level X TCG</a></div>
+          <form id="addToCart"><input name="offerListingID" value="3p-oid"><input type="submit" name="submit.buy-now"></form>
+        `,
+      };
+    }
+    throw new Error(`URL inesperada: ${url}`);
+  };
+
+  const watcher = new AmazonPriorityWatcher({
+    projectRoot,
+    warmSession,
+    getSettings: () => settings,
+    getProducts: () => [prod],
+    isAmazonRunning: () => true,
+    isPurchaseBusy: () => false,
+    isPurchaseProfileOpen: () => false,
+    onCheckoutOpened: async () => { handoffs++; },
+    httpClient,
+  });
+
+  const tick1 = await watcher.probeOnce(prod);
+  assert.equal(tick1.outcome, 'ineligible_buybox');
+  assert.equal(handoffs, 0);
+  assert.deepEqual(warmSession.scheduledCleanups, [item.itemId]);
+
+  // No tick seguinte, consulta a PDP filtrada com m=A1ZZFT5FULY4LN antes de disparar Buy Now cego
+  const tick2 = await watcher.probeOnce(prod);
+  assert.equal(tick2.outcome, 'ineligible_buybox');
+  assert.equal(handoffs, 0);
+  assert.equal(visitedUrls.filter(u => u === '/checkout/entry/buynow').length, 1);
+  assert.equal(visitedUrls.filter(u => u.startsWith(`/dp/${item.itemId}`)).length, 1);
 });

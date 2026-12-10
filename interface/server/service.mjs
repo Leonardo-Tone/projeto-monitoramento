@@ -1,6 +1,6 @@
 import { startAmazon, startML } from './adapters.mjs';
 
-import { productInput, applyObservation, confirmML } from './model.mjs';
+import { productInput, applyObservation, confirmML, MAX_AMAZON_PRIORITY_PRODUCTS } from './model.mjs';
 
 import { accountKeys, chromeProfile, cleanupAllProfileCaches, openAccountLogin } from './profiles.mjs';
 
@@ -19,13 +19,14 @@ import { MonitoringGate } from './monitoring-gate.mjs';
 import { isCaptchaError, openProductCaptcha } from './captcha-resolver.mjs';
 import { AmazonWarmSession } from './amazon-warm-session.mjs';
 import { runAmazonHybridPurchase } from './amazon-fast-purchase.mjs';
+import { AmazonPriorityWatcher } from './amazon-priority-watcher.mjs';
 
 
 const active=status=>['starting','running','reconnecting','stopping'].includes(status);
 
 export class MonitoringService {
 
-  constructor({registry,save,projectRoot,dataDirectory,adapters={amazon:startAmazon,ml:startML},loginOpener=openAccountLogin,captchaOpener=openProductCaptcha,captchaCooldownMs=60_000,notifier=notifySystem,purchaseRunner,amazonRunner=runAmazonHybridPurchase,amazonWarmSession=null,onProductsDisarmed=null,onObservation=null,onAlertEvent=null,claimPurchase=null,completePurchaseClaim=null}) {
+  constructor({registry,save,projectRoot,dataDirectory,adapters={amazon:startAmazon,ml:startML},loginOpener=openAccountLogin,captchaOpener=openProductCaptcha,captchaCooldownMs=60_000,notifier=notifySystem,purchaseRunner,amazonRunner=runAmazonHybridPurchase,amazonWarmSession=null,amazonPriorityWatcher=null,onProductsDisarmed=null,onObservation=null,onAlertEvent=null,claimPurchase=null,completePurchaseClaim=null}) {
 
     Object.assign(this,{registry,save,projectRoot,dataDirectory,adapters,loginOpener,captchaOpener,captchaCooldownMs,notifier,onProductsDisarmed,onObservation,onAlertEvent});
     this.activeCaptcha=null;
@@ -62,6 +63,21 @@ export class MonitoringService {
 
       getExpectedStores:()=>['amazon','ml'].filter(store=>registry.products.some(p=>p.store===store)),isPurchaseProfileOpen:()=>['amazon/purchase','ml/purchase'].some(key=>this.logins.has(key)||this.loginTasks.has(key)),notify:notice=>this.notify(notice),onProductsDisarmed:ids=>this.onProductsDisarmed?.(ids),claimPurchase,completePurchaseClaim,pauseMonitoring:signal=>this.monitorGate.pause(signal)});
 
+    this.amazonPriorityWatcher=amazonPriorityWatcher??new AmazonPriorityWatcher({
+      projectRoot,
+      warmSession:this.amazonWarmSession,
+      getSettings:()=>this.settings,
+      getProducts:()=>registry.products,
+      getOrders:()=>registry.purchaseOrders,
+      isAmazonRunning:()=>active(this.shops.amazon?.status),
+      isPurchaseBusy:()=>this.purchases.state().busy,
+      isPurchaseProfileOpen:()=>['amazon/purchase','ml/purchase'].some(key=>this.logins.has(key)||this.loginTasks.has(key)),
+      isMonitorPaused:()=>this.monitorGate.paused||Boolean(this.activeCaptcha),
+      onCheckoutOpened:({product,item,preOpenedCheckout})=>this.purchases.triggerPriorityAmazonCheckout({product,item,preOpenedCheckout}),
+      onCaptcha:prod=>this.handleCaptcha(prod),
+      enabled:adapters.amazon===startAmazon,
+    });
+
   }
 
   setMonitoringSchedule(schedule) {
@@ -76,9 +92,9 @@ export class MonitoringService {
 
   getIntervalSeconds() {
     const fromSchedule=Number(this.monitoringSchedule?.intervalSeconds);
-    if(Number.isInteger(fromSchedule)&&fromSchedule>=15&&fromSchedule<=120)return fromSchedule;
+    if(Number.isInteger(fromSchedule)&&fromSchedule>=1&&fromSchedule<=86400)return fromSchedule;
     const fromSettings=Number(this.settings?.monitoring?.intervalSeconds);
-    if(Number.isInteger(fromSettings)&&fromSettings>=15&&fromSettings<=120)return fromSettings;
+    if(Number.isInteger(fromSettings)&&fromSettings>=1&&fromSettings<=86400)return fromSettings;
     return 15;
   }
 
@@ -110,7 +126,7 @@ export class MonitoringService {
 
     const previous=structuredClone(this.registry.products);
 
-    try {fn();await this.save(this.registry);}
+    try {fn();await this.save(this.registry);this.amazonPriorityWatcher?.sync?.();}
 
     catch(e){this.registry.products=previous;throw e;}
 
@@ -120,13 +136,25 @@ export class MonitoringService {
 
     await this.mutate(()=>{
 
+      if(input?.priority===true&&input?.store==='ml')throw new Error('Modo Prioridade está disponível apenas para produtos da Amazon.');
+
       const product=productInput(input);
+
+      if(input?.priority===true&&product.store!=='amazon')throw new Error('Modo Prioridade está disponível apenas para produtos da Amazon.');
 
       if(this.registry.products.filter(p=>p.store===product.store).length>=10)throw new Error('O limite desta plataforma é de 10 produtos.');
 
       if(this.registry.products.some(p=>p.store===product.store&&p.code===product.code))throw new Error('Este anúncio já está cadastrado.');
 
+      if(product.priority&&product.target===null)throw new Error('Defina o preço limite antes de ativar o modo Prioridade.');
+
+      if(product.priority)product.auto=true;
+
       if(product.auto&&product.target===null)throw new Error('Defina o preço limite primeiro.');
+
+      if(product.priority&&this.registry.products.filter(p=>p.store==='amazon'&&p.priority).length>=MAX_AMAZON_PRIORITY_PRODUCTS){
+        throw new Error(`O limite do modo Prioridade é de até ${MAX_AMAZON_PRIORITY_PRODUCTS} produtos da Amazon.`);
+      }
 
       this.registry.products.push(product);
 
@@ -141,11 +169,17 @@ export class MonitoringService {
 
       const p=products.find(p=>p.id===id);if(!p)throw new Error('Produto não encontrado.');
 
-      const fields=['target','alert','auto','name','expectedSellerId','url','quantity'];
+      const fields=['target','alert','auto','priority','name','expectedSellerId','url','quantity'];
 
       if(Object.keys(patch).some(k=>!fields.includes(k)))throw new Error('Campo de produto não permitido.');
 
+      if(patch.priority===true&&p.store!=='amazon')throw new Error('Modo Prioridade está disponível apenas para produtos da Amazon.');
+
       const input={...p,...patch};
+
+      if(patch.priority===true&&patch.auto!==false)input.auto=true;
+
+      if(patch.auto===false)input.priority=false;
 
       const identity=productInput(input,p);
 
@@ -153,9 +187,17 @@ export class MonitoringService {
 
       const changed=identity.code!==p.code||(identity.catalog??null)!==(p.catalog??null)||identity.expectedSellerId!==p.expectedSellerId;
 
-      const updated=changed?{...productInput({...input,auto:false}),id:p.id}:identity;
+      const updated=changed?{...productInput({...input,auto:false,priority:false}),id:p.id}:identity;
+
+      if(patch.priority===true&&updated.target===null)throw new Error('Defina o preço limite antes de ativar o modo Prioridade.');
 
       if(updated.auto&&updated.target===null)updated.auto=false;
+
+      if(updated.store!=='amazon'||!updated.auto||updated.target===null)updated.priority=false;
+
+      if(updated.store==='amazon'&&updated.priority&&products.filter(other=>other.id!==id&&other.store==='amazon'&&other.priority).length>=MAX_AMAZON_PRIORITY_PRODUCTS){
+        throw new Error(`O limite do modo Prioridade é de até ${MAX_AMAZON_PRIORITY_PRODUCTS} produtos da Amazon.`);
+      }
 
       if(p.target!==updated.target||p.expectedSellerId!==updated.expectedSellerId){delete updated.mlConfirmation;delete p.mlConfirmation;delete updated.availabilityNotification;delete p.availabilityNotification;}
 
@@ -183,9 +225,9 @@ export class MonitoringService {
 
       this.registry.pendingProductEdits[id]={patch:{...(previous?.patch??{}),...patch},savedAt:new Date().toISOString()};
 
-      try{await this.save(this.registry);}catch(error){if(previous)this.registry.pendingProductEdits[id]=previous;else delete this.registry.pendingProductEdits[id];throw error;}
+      try{await this.save(this.registry);this.amazonPriorityWatcher?.sync?.();}catch(error){if(previous)this.registry.pendingProductEdits[id]=previous;else delete this.registry.pendingProductEdits[id];throw error;}
 
-    }else{const pending=this.registry.pendingProductEdits[id];await this.mutate(()=>this.applyPatch(this.registry.products,id,{...(pending?.patch??{}),...patch}));delete this.registry.pendingProductEdits[id];await this.save(this.registry);}
+    }else{const pending=this.registry.pendingProductEdits[id];await this.mutate(()=>this.applyPatch(this.registry.products,id,{...(pending?.patch??{}),...patch}));delete this.registry.pendingProductEdits[id];await this.save(this.registry);this.amazonPriorityWatcher?.sync?.();}
 
   });}
 
@@ -196,7 +238,7 @@ export class MonitoringService {
       for(const p of this.registry.products.filter(p=>p.store===store)){
         const pending=this.registry.pendingProductEdits[p.id];if(pending){this.applyPatch(this.registry.products,p.id,pending.patch);delete this.registry.pendingProductEdits[p.id];changed=true;}
       }
-      if(changed)await this.save(this.registry);
+      if(changed){await this.save(this.registry);this.amazonPriorityWatcher?.sync?.();}
     }catch(error){this.registry.products=previousProducts;this.registry.pendingProductEdits=previousPending;throw error;}
     this.cycleSequence[store]++;
     const products=structuredClone(this.registry.products.filter(p=>p.store===store));this.cycleProducts.set(store,products);return products;
@@ -218,6 +260,10 @@ export class MonitoringService {
         if(this.registry.products.some(p=>p.store===identity.store&&p.code===identity.code))continue;
 
         if(this.registry.products.filter(p=>p.store===identity.store).length>=10)continue;
+
+        if(identity.store!=='amazon'||!identity.auto||identity.target===null)identity.priority=false;
+
+        if(identity.priority&&this.registry.products.filter(p=>p.store==='amazon'&&p.priority).length>=MAX_AMAZON_PRIORITY_PRODUCTS)identity.priority=false;
 
         this.registry.products.push(identity);
 
@@ -420,6 +466,7 @@ export class MonitoringService {
     }
 
     void this.amazonWarmSession?.sync?.().catch(()=>{});
+    this.amazonPriorityWatcher?.sync?.();
 
   }
 
@@ -432,6 +479,7 @@ export class MonitoringService {
 
     for(const [store,job] of jobs){this.shops[store]={status:'stopping',message:'Aguardando a consulta em andamento…'};job.controller.abort();}
 
+    await this.amazonPriorityWatcher?.stop?.().catch(()=>{});
     await Promise.allSettled([...jobs.map(([,job])=>job.promise),captcha?.promise,this.purchases.stop()].filter(Boolean));
     await this.amazonWarmSession?.close?.().catch(()=>{});
     await Promise.all([this.log.flush(),this.recoveryLog.flush()]);
@@ -440,9 +488,9 @@ export class MonitoringService {
 
   }
 
-  async updateSettings(input) {
+  async updateSettings(input,options={}) {
 
-    this.ensureEditable();const settings=validateSettings(input);
+    this.ensureEditable();const settings=validateSettings(input,options);
 
     if(JSON.stringify(settings)===JSON.stringify(this.settings))return;
 
@@ -463,6 +511,7 @@ export class MonitoringService {
       }
 
       await this.save(this.registry);
+      this.amazonPriorityWatcher?.sync?.();
 
     }catch(e){Object.assign(this.registry,previous);this.settings=previous.settings;throw e;}
 
@@ -480,7 +529,10 @@ export class MonitoringService {
 
     if(this.logins.has(key)||this.loginTasks.has(key))throw new Error('A preparação deste perfil já está aberta.');
 
-    if(purpose==='purchase')await this.amazonWarmSession?.suspend?.().catch(()=>{});
+    if(purpose==='purchase'){
+      await this.amazonPriorityWatcher?.stop?.().catch(()=>{});
+      await this.amazonWarmSession?.suspend?.().catch(()=>{});
+    }
 
     const task=this.loginOpener({projectRoot:this.projectRoot,dataDirectory:this.dataDirectory,store,purpose});
 
@@ -492,10 +544,10 @@ export class MonitoringService {
 
       this.logins.set(key,browser);
 
-      browser.once('disconnected',()=>{if(this.logins.get(key)===browser)this.logins.delete(key);if(purpose==='purchase')void this.amazonWarmSession?.sync?.().catch(()=>{});});
+      browser.once('disconnected',()=>{if(this.logins.get(key)===browser)this.logins.delete(key);if(purpose==='purchase'){void this.amazonWarmSession?.sync?.().catch(()=>{});this.amazonPriorityWatcher?.sync?.();}});
 
     } catch(error) {
-      if(purpose==='purchase')void this.amazonWarmSession?.sync?.().catch(()=>{});
+      if(purpose==='purchase'){void this.amazonWarmSession?.sync?.().catch(()=>{});this.amazonPriorityWatcher?.sync?.();}
       throw error;
     } finally {this.loginTasks.delete(key);}
 
@@ -511,7 +563,7 @@ export class MonitoringService {
 
     if(browser){await browser.close();if(this.logins.get(key)===browser)this.logins.delete(key);}
 
-    if(purpose==='purchase')void this.amazonWarmSession?.sync?.().catch(()=>{});
+    if(purpose==='purchase'){void this.amazonWarmSession?.sync?.().catch(()=>{});this.amazonPriorityWatcher?.sync?.();}
 
   }
 

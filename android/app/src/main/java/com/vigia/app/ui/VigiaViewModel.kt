@@ -587,7 +587,8 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateMonitoringInterval(seconds: Int) {
         viewModelScope.launch {
-            val clamped = seconds.coerceIn(15, 120)
+            val isAdmin = _uiState.value.user?.role == "admin"
+            val clamped = if (isAdmin) seconds.coerceIn(1, 86400) else seconds.coerceIn(15, 120)
             try {
                 val schedule = api.controlMonitoring(intervalSeconds = clamped)
                 _uiState.update {
@@ -614,6 +615,7 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
         auto: Boolean,
         expectedSellerId: String?,
         notificationLevel: String,
+        priority: Boolean = false,
     ) {
         viewModelScope.launch {
             val store = StoreDetector.detectStoreFromUrl(url)
@@ -634,6 +636,12 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
                 _uiState.update { it.copy(errorMessage = "Este anúncio ($newCode) já está cadastrado.") }
                 return@launch
             }
+            val effectivePriority = store == "amazon" && target != null && priority
+            if (effectivePriority && otherStoreProducts.count { it.priority } >= 2) {
+                _uiState.update { it.copy(errorMessage = "O limite do modo Prioridade é de até 2 produtos da Amazon.") }
+                return@launch
+            }
+            val effectiveAuto = if (target == null) false else (auto || effectivePriority)
             val item = ProductItem(
                 id = existingId ?: UUID.randomUUID().toString(),
                 store = store,
@@ -644,7 +652,8 @@ class VigiaViewModel(application: Application) : AndroidViewModel(application) {
                 target = target,
                 quantity = quantity.coerceIn(1, 100),
                 alert = alert,
-                auto = if (target == null) false else auto,
+                auto = effectiveAuto,
+                priority = effectiveAuto && effectivePriority,
                 expectedSellerId = if (store == "ml") expectedSellerId?.trim()?.takeIf { it.isNotEmpty() } else null,
                 notificationLevel = notificationLevel,
             )
