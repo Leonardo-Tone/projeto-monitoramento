@@ -110,11 +110,22 @@ export class AmazonPriorityWatcher {
     this._parser = null;
     this._$load = null;
     this.probesByAsin = new Map();
+    this.lastProbeByAsin = new Map();
+    this.recentProbes = [];
     this.ineligibleBuyBoxByAsin = new Map();
     this.controller = null;
     this.loopPromise = null;
     this.cursor = 0;
     this.fallbackCsrf = '';
+  }
+
+  state() {
+    return {
+      running: Boolean(this.loopPromise),
+      activeAsins: this.eligiblePriorityProducts().map(p => p.code),
+      byAsin: Object.fromEntries(this.lastProbeByAsin),
+      recent: this.recentProbes.slice(-20),
+    };
   }
 
   getParser() {
@@ -201,15 +212,47 @@ export class AmazonPriorityWatcher {
       if (!list.length) break;
       const product = list[this.cursor++ % list.length];
       let outcome = 'out_of_stock';
+      const startedAt = Date.now();
+      let probeMeta = null;
       try {
         const res = await this.probeOnce(product, { signal });
         outcome = res?.outcome ?? 'out_of_stock';
-        this.onProbe?.({ asin: product.code, productId: product.id, outcome });
+        probeMeta = {
+          asin: product.code,
+          productId: product.id,
+          at: new Date().toISOString(),
+          outcome,
+          method: res?.method ?? null,
+          httpStatus: res?.httpStatus ?? null,
+          responseUrl: res?.responseUrl ?? null,
+          htmlBytes: res?.htmlBytes ?? null,
+          durationMs: Date.now() - startedAt,
+          count: this.probesByAsin.get(product.code) ?? 0,
+        };
       } catch (err) {
         if (signal.aborted || err?.name === 'AbortError') break;
         if (err?.code === 'CAPTCHA') outcome = 'captcha';
         else if (err?.code === 'SESSION_REQUIRED') outcome = 'session_required';
         else outcome = 'error';
+        probeMeta = {
+          asin: product.code,
+          productId: product.id,
+          at: new Date().toISOString(),
+          outcome,
+          method: null,
+          httpStatus: null,
+          responseUrl: null,
+          htmlBytes: null,
+          durationMs: Date.now() - startedAt,
+          count: this.probesByAsin.get(product.code) ?? 0,
+          error: err?.message ?? String(err),
+        };
+      }
+      if (probeMeta) {
+        this.lastProbeByAsin.set(product.code, probeMeta);
+        this.recentProbes.push(probeMeta);
+        if (this.recentProbes.length > 50) this.recentProbes.splice(0, this.recentProbes.length - 50);
+        try { this.onProbe?.(probeMeta); } catch {}
       }
       if (signal.aborted) break;
       if (outcome === 'http_503') {
@@ -270,28 +313,29 @@ export class AmazonPriorityWatcher {
         });
       } catch (err) {
         if (err?.name === 'AbortError' || /abort|timed? ?out/i.test(err?.message ?? '')) {
-          return { outcome: 'timeout' };
+          return { outcome: 'timeout', method: 'buynow', httpStatus: null, responseUrl: null, htmlBytes: 0 };
         }
         throw err;
       }
-      if (res?.timedOut) return { outcome: 'timeout' };
+      if (res?.timedOut) return { outcome: 'timeout', method: 'buynow', httpStatus: null, responseUrl: null, htmlBytes: 0 };
+      const html = String(res.html ?? '');
+      const resUrl = String(res.url ?? '');
+      const meta = { method: 'buynow', httpStatus: res?.status ?? null, responseUrl: resUrl, htmlBytes: html.length };
       const problem = classifyResponse(res);
-      if (problem) return { outcome: problem };
+      if (problem) return { outcome: problem, ...meta };
       if (res.status === 400 || res.status === 403) {
         sessionHandle?.dropCsrfToken?.();
         this.fallbackCsrf = '';
-        return { outcome: 'token_invalid' };
+        return { outcome: 'token_invalid', ...meta };
       }
-      const html = String(res.html ?? '');
-      const resUrl = String(res.url ?? '');
       const pid = extractPid(resUrl, html);
       if (pid) {
         const $ = $load(html);
         if (PRIME_INTERSTITIAL_RE.test(html) || findCheckoutOrderForm($) || $('form.pmts-select-payment-instrument-form').length > 0) {
-          return { outcome: 'checkout_opened', opened: { pid, html, url: resUrl, $ } };
+          return { outcome: 'checkout_opened', opened: { pid, html, url: resUrl, $ }, ...meta };
         }
       }
-      return { outcome: 'out_of_stock' };
+      return { outcome: 'out_of_stock', ...meta };
     };
 
     const probeCount = (this.probesByAsin.get(asin) ?? 0) + 1;
@@ -325,9 +369,10 @@ export class AmazonPriorityWatcher {
         }
         throw err;
       }
-      if (pdpRes?.timedOut) return { outcome: 'timeout' };
+      if (pdpRes?.timedOut) return { outcome: 'timeout', method: 'pdp', httpStatus: null, responseUrl: null, htmlBytes: 0 };
+      const pdpMeta = { method: 'pdp', httpStatus: pdpRes?.status ?? null, responseUrl: String(pdpRes?.url ?? ''), htmlBytes: String(pdpRes?.html ?? '').length };
       const problem = classifyResponse(pdpRes);
-      if (problem) return { outcome: problem };
+      if (problem) return { outcome: problem, ...pdpMeta };
       const $pdp = $load(String(pdpRes.html ?? ''));
       const freshTok = extractCsrf($pdp);
       if (freshTok) {
@@ -337,13 +382,13 @@ export class AmazonPriorityWatcher {
       const hasBuyBtn = $pdp('form#addToCart').first().find('input[name="submit.buy-now"], #buy-now-button').length > 0;
       if (!hasBuyBtn) {
         if (!hasIneligibleAodOffers) this.ineligibleBuyBoxByAsin.set(asin, false);
-        return { outcome: 'out_of_stock' };
+        return { outcome: 'out_of_stock', ...pdpMeta };
       }
       const pdpForm = extractPdpBuyNowForm($pdp, { quantity, sellerId: onlyAmazon ? 'AMAZON_DIRECT' : null });
       const pdpPriceCents = extractPdpPriceCents($pdp);
       if (!pdpForm || (pdpPriceCents !== null && pdpPriceCents > limitCents)) {
         this.ineligibleBuyBoxByAsin.set(asin, true);
-        return { outcome: 'ineligible_buybox' };
+        return { outcome: 'ineligible_buybox', ...pdpMeta };
       }
       this.ineligibleBuyBoxByAsin.set(asin, false);
       buyResult = await sendBuyNow(pdpForm.params.toString());
@@ -406,10 +451,17 @@ export class AmazonPriorityWatcher {
       }
     }
 
+    const buyMeta = {
+      method: buyResult.method ?? 'buynow',
+      httpStatus: buyResult.httpStatus ?? null,
+      responseUrl: buyResult.responseUrl ?? null,
+      htmlBytes: buyResult.htmlBytes ?? null,
+    };
+
     const review = parser.review(opened.html);
     if (review.deliveryBlocker) {
       this.warmSession?.scheduleSurgicalCartCleanup?.(asin);
-      return { outcome: 'out_of_stock' };
+      return { outcome: 'out_of_stock', ...buyMeta };
     }
     if (review.lineCount === 1) {
       const wrongSeller = onlyAmazon && review.seller && !/^amazon\.com\.br$/i.test(review.seller);
@@ -417,13 +469,13 @@ export class AmazonPriorityWatcher {
       if (wrongSeller || overLimit) {
         this.ineligibleBuyBoxByAsin.set(asin, true);
         this.warmSession?.scheduleSurgicalCartCleanup?.(asin);
-        return { outcome: 'ineligible_buybox' };
+        return { outcome: 'ineligible_buybox', ...buyMeta };
       }
     }
 
     if (this.isPurchaseBusy?.()) {
       this.warmSession?.scheduleSurgicalCartCleanup?.(asin);
-      return { outcome: 'busy' };
+      return { outcome: 'busy', ...buyMeta };
     }
 
     const derivedUnitCents = Number.isSafeInteger(review.subtotalCents) && review.subtotalCents > 0 && review.subtotalCents % quantity === 0
@@ -450,6 +502,6 @@ export class AmazonPriorityWatcher {
       preOpenedCheckout: { pid: opened.pid, html: opened.html, url: opened.url },
     });
 
-    return { outcome: 'handoff', item: priorityItem };
+    return { outcome: 'handoff', item: priorityItem, ...buyMeta };
   }
 }

@@ -11,6 +11,8 @@ import { PurchaseManager } from './purchase-manager.mjs';
 import { notifySystem } from './system-notifications.mjs';
 
 import { randomUUID } from 'node:crypto';
+import { appendFile, mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
 
 import { MonitorLog } from './monitor-log.mjs';
 
@@ -75,6 +77,11 @@ export class MonitoringService {
       isMonitorPaused:()=>this.monitorGate.paused||Boolean(this.activeCaptcha),
       onCheckoutOpened:({product,item,preOpenedCheckout})=>this.purchases.triggerPriorityAmazonCheckout({product,item,preOpenedCheckout}),
       onCaptcha:prod=>this.handleCaptcha(prod),
+      onProbe:entry=>{
+        if(!dataDirectory||dataDirectory==='test')return;
+        const dir=join(dataDirectory,'diagnostics');
+        void mkdir(dir,{recursive:true}).then(()=>appendFile(join(dir,'amazon-priority-probes.jsonl'),JSON.stringify(entry)+'\n','utf8')).catch(()=>{});
+      },
       enabled:adapters.amazon===startAmazon,
     });
 
@@ -110,7 +117,7 @@ export class MonitoringService {
 
     return {products:this.displayProducts(),settings:this.settings,shops,monitoringPaused:this.monitorGate.paused,running:Object.values(this.shops).some(s=>active(s.status)),events:this.events,purchases:this.purchases.state(),notifications:this.registry.notificationOutbox.slice(-20),
 
-      accounts:Object.fromEntries(accountKeys.map(key=>[key,{status:this.loginTasks.has(key)?'opening':this.logins.has(key)?'open':'closed',profileLabel:chromeProfile(this.projectRoot,this.dataDirectory,...key.split('/')).label}])),storageError:this.storageError};
+      accounts:Object.fromEntries(accountKeys.map(key=>[key,{status:this.loginTasks.has(key)?'opening':this.logins.has(key)?'open':'closed',profileLabel:chromeProfile(this.projectRoot,this.dataDirectory,...key.split('/')).label}])),priorityWatcher:this.amazonPriorityWatcher?.state?.()??null,storageError:this.storageError};
 
   }
 
