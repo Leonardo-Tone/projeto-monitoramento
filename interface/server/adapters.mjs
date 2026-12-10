@@ -184,7 +184,10 @@ export async function startAmazon({projectRoot,dataDirectory,products,signal,onR
     cycleEntries.push({ok:false,product,error:{code:e.code,status:e.status,message:e.message}});
     onResult(product.id,{at:e.horario,error:`${e.code}: ${e.message}`});
   });
-  monitor.on('event',e=>onEvent({id:e.id,productId:byAsin.get(e.asin)?.id,type:e.tipo,at:e.horario}));
+  monitor.on('event',e=>{
+    if(e.tipo==='ALVO_ATINGIDO')return;
+    onEvent({id:e.id,productId:byAsin.get(e.asin)?.id,type:e.tipo,at:e.horario});
+  });
   monitor.on('cycle',()=>{pendingCycle=summarizeCycleOutcome(cycleEntries);});
   monitor.on('status',e=>{if(e.status==='RODANDO'){const sec=Number(e.intervalSeconds)||safeIntervalSec;onStatus('running',`Monitoramento ativo · atualizações a cada ${sec} s`);}else if(e.status==='INTERROMPIDO'&&!signal.aborted)onStatus('error',e.motivo??'Monitor interrompido.');});
   const abort=()=>monitor.parar('PARADA_MANUAL');
