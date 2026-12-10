@@ -1160,3 +1160,53 @@ test('AmazonPriorityWatcher rejects third-party BuyBox checkout without creating
   assert.equal(visitedUrls.filter(u => u === '/checkout/entry/buynow').length, 1);
   assert.equal(visitedUrls.filter(u => u.startsWith(`/dp/${item.itemId}`)).length, 1);
 });
+
+test('AmazonPriorityWatcher classifies NoDeliveryOptionAvailableForLineItemMessage as delivery_unavailable and uses 8000ms buynow timeout', async () => {
+  const settings = defaults();
+  settings.amazon.purchase.enabled = true;
+
+  const prod = {
+    id: 'amz-prio-deliv',
+    store: 'amazon',
+    code: item.itemId,
+    url: `https://www.amazon.com.br/dp/${item.itemId}`,
+    name: 'Ditto 30 Anos',
+    auto: true,
+    priority: true,
+    target: 315,
+    quantity: 1,
+    amazonOffers: [],
+  };
+  const warmSession = makeMockWarmSession();
+  let seenTimeoutMs = null;
+
+  const httpClient = async ({ url, timeoutMs }) => {
+    if (url === '/checkout/entry/buynow') {
+      seenTimeoutMs = timeoutMs;
+      return {
+        status: 200,
+        url: 'https://www.amazon.com.br/checkout/entry/buynow',
+        html: '<div id="checkout-experience-container"><div data-messageid="NoDeliveryOptionAvailableForLineItemMessage"><span>Lamentamos, esse item não está disponível no seu endereço nesse momento.</span></div></div>',
+      };
+    }
+    throw new Error(`URL inesperada: ${url}`);
+  };
+
+  const watcher = new AmazonPriorityWatcher({
+    projectRoot,
+    warmSession,
+    getSettings: () => settings,
+    getProducts: () => [prod],
+    isAmazonRunning: () => true,
+    isPurchaseBusy: () => false,
+    isPurchaseProfileOpen: () => false,
+    onCheckoutOpened: async () => { throw new Error('não deveria abrir checkout'); },
+    httpClient,
+  });
+
+  const tick = await watcher.probeOnce(prod);
+  assert.equal(seenTimeoutMs, 8000);
+  assert.equal(tick.outcome, 'delivery_unavailable');
+  assert.equal(tick.method, 'buynow');
+  assert.equal(tick.httpStatus, 200);
+});

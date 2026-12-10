@@ -15,9 +15,11 @@ import {
 } from './amazon-fast-purchase.mjs';
 
 export const DEFAULT_PRIORITY_INTERVAL_MS = 1500;
+export const DEFAULT_PRIORITY_BUYNOW_TIMEOUT_MS = 8000;
 const DEFAULT_HTTP_503_BACKOFF_MS = 45_000;
 const CAPTCHA_PATTERN = /<title[^>]*>\s*robot check|id=["']captchacharacters["']|\/errors\/validateCaptcha/i;
 const SESSION_URL_PATTERN = /\/ap\/(?:signin|cvf)|account-verification/i;
+const DELIVERY_UNAVAILABLE_PATTERN = /NoDeliveryOptionAvailableForLineItemMessage|n[aã]o est[aá] dispon[ií]vel no seu endere[cç]o|cannot be shipped to your selected delivery location/i;
 
 function cheerioLoader(projectRoot) {
   return createRequire(join(projectRoot, 'Amazon', 'amazon-monitor-core', 'package.json'))('cheerio').load;
@@ -81,6 +83,7 @@ export class AmazonPriorityWatcher {
     httpClient = null,
     enabled = true,
     intervalMs = DEFAULT_PRIORITY_INTERVAL_MS,
+    buyNowTimeoutMs = DEFAULT_PRIORITY_BUYNOW_TIMEOUT_MS,
     pdpRefreshEvery = 15,
     http503BackoffMs = DEFAULT_HTTP_503_BACKOFF_MS,
     sleep = null,
@@ -102,6 +105,7 @@ export class AmazonPriorityWatcher {
       httpClient,
       enabled,
       intervalMs,
+      buyNowTimeoutMs,
       pdpRefreshEvery,
       http503BackoffMs,
       sleep,
@@ -309,7 +313,7 @@ export class AmazonPriorityWatcher {
           method: 'POST',
           headers: { 'content-type': 'application/x-www-form-urlencoded' },
           body,
-          timeoutMs: 2500,
+          timeoutMs: this.buyNowTimeoutMs,
         });
       } catch (err) {
         if (err?.name === 'AbortError' || /abort|timed? ?out/i.test(err?.message ?? '')) {
@@ -334,6 +338,9 @@ export class AmazonPriorityWatcher {
         if (PRIME_INTERSTITIAL_RE.test(html) || findCheckoutOrderForm($) || $('form.pmts-select-payment-instrument-form').length > 0) {
           return { outcome: 'checkout_opened', opened: { pid, html, url: resUrl, $ }, ...meta };
         }
+      }
+      if (DELIVERY_UNAVAILABLE_PATTERN.test(html)) {
+        return { outcome: 'delivery_unavailable', ...meta };
       }
       return { outcome: 'out_of_stock', ...meta };
     };
@@ -461,7 +468,7 @@ export class AmazonPriorityWatcher {
     const review = parser.review(opened.html);
     if (review.deliveryBlocker) {
       this.warmSession?.scheduleSurgicalCartCleanup?.(asin);
-      return { outcome: 'out_of_stock', ...buyMeta };
+      return { outcome: 'delivery_unavailable', ...buyMeta };
     }
     if (review.lineCount === 1) {
       const wrongSeller = onlyAmazon && review.seller && !/^amazon\.com\.br$/i.test(review.seller);
