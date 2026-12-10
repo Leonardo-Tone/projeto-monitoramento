@@ -504,13 +504,14 @@ test('PurchaseManager Attack Window retries transient errors with progressive ba
   assert.equal(prod.auto, true);
   assert.deepEqual(warmStub.cleanups, [item.itemId]);
 
-  // Próximo restock ainda encontra o produto elegível (CANCELLED não bloqueia)
+  // Próximo restock (após sair de disponível no AOD) encontra o produto elegível novamente (CANCELLED não bloqueia)
   let boughtOnNext = false;
   manager.amazonRunner = async ({ stage }) => {
     boughtOnNext = true;
     await stage('FINALIZING', 'Finalizando');
     return { payment: 'pix', paid: false, code: validPixCode, items: [{ ...item, productId: prod.id }], totalCents: 14249 };
   };
+  manager.noteAmazonObservation(prod, { available: false, eligible: false });
   await manager.triggerAmazonProduct(prod);
   await manager.task;
   assert.equal(boughtOnNext, true);
@@ -1209,4 +1210,82 @@ test('AmazonPriorityWatcher classifies NoDeliveryOptionAvailableForLineItemMessa
   assert.equal(tick.outcome, 'delivery_unavailable');
   assert.equal(tick.method, 'buynow');
   assert.equal(tick.httpStatus, 200);
+});
+
+test('PurchaseManager suppresses immediate AOD re-trigger after exhausting Amazon attack window until unavailable or offerId changes', async () => {
+  const settings = defaults();
+  settings.amazon.purchase.enabled = true;
+  settings.amazon.purchase.paymentMethod = 'pix';
+
+  const prod = {
+    id: 'amz-suppress-1',
+    store: 'amazon',
+    code: item.itemId,
+    url: `https://www.amazon.com.br/dp/${item.itemId}`,
+    name: 'Ditto 30 Anos',
+    auto: true,
+    target: 315,
+    quantity: 1,
+    available: true,
+    eligible: true,
+    lastCheckedAt: new Date().toISOString(),
+    amazonOffers: [{
+      offerId: 'oid-stale-1',
+      sellerId: 'AMAZON_DIRECT',
+      vendedor: 'Amazon.com.br',
+      enviadoPor: 'Amazon.com.br',
+      categoria: 'AMAZON_DIRETA',
+      precoNormalCentavos: 30599,
+      minQty: 1,
+      maxQty: 1,
+    }],
+  };
+  const registry = { schemaVersion: 1, products: [prod], purchaseOrders: [] };
+  let runnerCalls = 0;
+
+  const manager = new PurchaseManager({
+    registry,
+    save: async () => {},
+    projectRoot,
+    dataDirectory: 'test',
+    getSettings: () => settings,
+    getProducts: () => registry.products,
+    getExpectedStores: () => ['amazon'],
+    isPurchaseProfileOpen: () => false,
+    notify: async () => {},
+    amazonAttackMaxAttempts: 2,
+    sleep: async () => {},
+    amazonRunner: async () => {
+      runnerCalls++;
+      throw new AmazonTransientPurchaseError('OUT_OF_STOCK', 'sem estoque');
+    },
+  });
+  manager.resetCycles();
+
+  // 1ª janela: 2 tentativas e encerra como CANCELLED
+  await manager.triggerAmazonProduct(prod);
+  await manager.task;
+  assert.equal(runnerCalls, 2);
+  assert.equal(registry.purchaseOrders.length, 1);
+  assert.equal(registry.purchaseOrders[0].status, 'CANCELLED');
+
+  // Mesmo produto + mesmo offerId no ciclo seguinte NÃO deve abrir 2ª janela
+  await manager.triggerAmazonProduct(prod);
+  assert.equal(manager.task, null);
+  assert.equal(registry.purchaseOrders.length, 1);
+  assert.equal(runnerCalls, 2);
+
+  // Após ficar indisponível no AOD e voltar, libera novo disparo
+  manager.noteAmazonObservation(prod, { available: false, eligible: false });
+  await manager.triggerAmazonProduct(prod);
+  await manager.task;
+  assert.equal(registry.purchaseOrders.length, 2);
+  assert.equal(runnerCalls, 4);
+
+  // Também libera se o offerId mudar para uma oferta nova
+  prod.amazonOffers[0].offerId = 'oid-fresh-2';
+  await manager.triggerAmazonProduct(prod);
+  await manager.task;
+  assert.equal(registry.purchaseOrders.length, 3);
+  assert.equal(runnerCalls, 6);
 });

@@ -49,9 +49,23 @@ export class PurchaseManager {
       if(['PIX_PENDING','CARD_PAID'].includes(order.status)&&this.disarmProducts(order).length){order.autoDisabledAt??=new Date().toISOString();this.recoveredChanges=true;}
       if(order.historyVerification?.status==='PENDING'){order.historyVerification={status:'UNAVAILABLE'};this.recoveredChanges=true;}
     }
-    this.cycles=new Map();this.consumed=new Map();this.task=null;this.controller=null;this.paused=true;
+    this.cycles=new Map();this.consumed=new Map();this.exhaustedAmazonByProduct=new Map();this.task=null;this.controller=null;this.paused=true;
   }
-  resetCycles(){this.cycles.clear();this.consumed.clear();this.amazonConsumed=0;this.paused=false;}
+  resetCycles(){this.cycles.clear();this.consumed.clear();this.exhaustedAmazonByProduct.clear();this.amazonConsumed=0;this.paused=false;}
+  noteAmazonObservation(product,qualified){
+    if(!product||product.store!=='amazon'||qualified?.error)return;
+    const eligibleNow=qualified.available===true&&qualified.eligible!==false;
+    if(!eligibleNow)this.exhaustedAmazonByProduct.delete(product.id);
+  }
+  isAmazonAodSuppressed(item){
+    const rec=this.exhaustedAmazonByProduct.get(item?.productId);
+    if(!rec)return false;
+    if(rec.offerId&&item?.offerId&&rec.offerId!==item.offerId){
+      this.exhaustedAmazonByProduct.delete(item.productId);
+      return false;
+    }
+    return true;
+  }
   invalidateCycle(store){const previous=this.cycles.get(store);if(previous)previous.ok=false;}
   state(){return {busy:Boolean(this.task),error:this.failure??null,orders:this.registry.purchaseOrders.slice(-50)};}
   disarmProducts(order){
@@ -75,7 +89,9 @@ export class PurchaseManager {
         amazon.sequence>(this.amazonConsumed??0)){
       platform='amazon';
       this.amazonConsumed=amazon.sequence;
-      items=amazonCandidates(amazon.products??this.getProducts(),this.registry.purchaseOrders,new Set(amazon.ids),settings.amazon).slice(0,1);
+      items=amazonCandidates(amazon.products??this.getProducts(),this.registry.purchaseOrders,new Set(amazon.ids),settings.amazon)
+        .filter(item=>!this.isAmazonAodSuppressed(item))
+        .slice(0,1);
     }
     if(mlReady)for(const key of stores)this.consumed.set(key,this.cycles.get(key).sequence);
     if(!items.length)return;
@@ -84,7 +100,9 @@ export class PurchaseManager {
   async triggerAmazonProduct(product){
     const settings=structuredClone(this.getSettings());
     if(this.failure||this.paused||this.task||!product||product.store!=='amazon'||!settings.amazon?.purchase?.enabled)return;
-    const items=amazonCandidates([product],this.registry.purchaseOrders,new Set([product.id]),settings.amazon).slice(0,1);
+    const items=amazonCandidates([product],this.registry.purchaseOrders,new Set([product.id]),settings.amazon)
+      .filter(item=>!this.isAmazonAodSuppressed(item))
+      .slice(0,1);
     if(!items.length)return;
     return this.startPurchase('amazon',items,settings);
   }
@@ -95,6 +113,7 @@ export class PurchaseManager {
     const blockedIds=new Set(blockedOrders.flatMap(o=>o.items.map(i=>i.productId)));
     const blockedAsins=new Set(blockedOrders.filter(o=>o.store==='amazon').flatMap(o=>o.items.map(i=>i.itemId)));
     if(blockedIds.has(product.id)||blockedAsins.has(product.code))return;
+    this.exhaustedAmazonByProduct.delete(product.id);
     return this.startPurchase('amazon',[item],settings,{preOpenedCheckout});
   }
   async startPurchase(platform,items,settings,{preOpenedCheckout=null}={}){
@@ -180,6 +199,7 @@ export class PurchaseManager {
               }
               order.human=null;
               order.status='CANCELLED';
+              for(const it of order.items)this.exhaustedAmazonByProduct.set(it.productId,{offerId:it.offerId??null,exhaustedAt:Date.now()});
               order.failure={step:String(attemptError.purchaseStep??order.message).slice(0,250),name:String(attemptError.name??'Error'),detail:String(attemptError.message).slice(0,500),at:new Date().toISOString(),...(attemptError.diagnosticFile?{diagnosticFile:attemptError.diagnosticFile}:{})};
               order.message=`Janela de ataque encerrada após ${maxAttempts} tentativas sem estoque disponível. Compra automática permanece ativa.`;
               order.updatedAt=new Date().toISOString();

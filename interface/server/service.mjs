@@ -371,6 +371,7 @@ export class MonitoringService {
     }
     const snapshot=this.cycleProducts.get(product.store)?.find(p=>p.id===id);if(snapshot)Object.assign(snapshot,structuredClone(product));
 
+    if(product.store==='amazon')this.purchases.noteAmazonObservation(product,qualified);
     if(!qualified.error&&product.store==='amazon'&&product.auto&&this.settings.amazon?.purchase?.enabled&&!this.purchases.state().busy&&active(this.shops.amazon?.status)){
       void this.purchases.triggerAmazonProduct(structuredClone(product)).catch(()=>{});
     }
