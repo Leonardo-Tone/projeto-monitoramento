@@ -412,7 +412,7 @@ export class AmazonPriorityWatcher {
       let aodRes;
       try {
         aodRes = await transport({
-          url: `/gp/product/ajax/ref=dp_aod_ALL_mbc?asin=${asin}&pc=dp&experienceId=aodAjaxMain&_=${Date.now()}`,
+          url: `/gp/product/ajax/aodAjaxMain/?asin=${asin}&pc=dp&_=${Date.now()}`,
           method: 'GET',
           headers: { 'x-requested-with': 'XMLHttpRequest', accept: 'text/html,*/*' },
           timeoutMs: 6000,

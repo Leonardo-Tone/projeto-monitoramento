@@ -1,6 +1,6 @@
 {
   "name": "vigia-local",
-  "version": "0.17.6",
+  "version": "0.17.7",
   "private": true,
   "type": "module",
   "engines": { "node": ">=20.18.1" },

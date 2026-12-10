@@ -1315,7 +1315,7 @@ test('AmazonPriorityWatcher probes lightweight AOD Ajax for ineligible-3p produc
 
   const httpClient = async ({ url, body }) => {
     seenUrls.push(url);
-    if (url.startsWith('/gp/product/ajax/ref=dp_aod_ALL_mbc')) {
+    if (url.startsWith('/gp/product/ajax/aodAjaxMain/')) {
       return {
         status: 200,
         url: `https://www.amazon.com.br${url}`,
@@ -1355,6 +1355,6 @@ test('AmazonPriorityWatcher probes lightweight AOD Ajax for ineligible-3p produc
   const tick = await watcher.probeOnce(prod);
   assert.equal(tick.outcome, 'handoff');
   assert.equal(handedOff.item.offerId, 'fresh-aod-amazon-oid');
-  assert.ok(seenUrls[0].startsWith('/gp/product/ajax/ref=dp_aod_ALL_mbc'));
+  assert.ok(seenUrls[0].startsWith('/gp/product/ajax/aodAjaxMain/'));
   assert.equal(seenUrls[1], '/checkout/entry/buynow');
 });
