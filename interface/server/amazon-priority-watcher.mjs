@@ -14,7 +14,7 @@ import {
   PRIME_INTERSTITIAL_RE,
 } from './amazon-fast-purchase.mjs';
 
-export const DEFAULT_PRIORITY_INTERVAL_MS = 1500;
+export const DEFAULT_PRIORITY_INTERVAL_MS = 500;
 export const DEFAULT_PRIORITY_BUYNOW_TIMEOUT_MS = 8000;
 const DEFAULT_HTTP_503_BACKOFF_MS = 45_000;
 const CAPTCHA_PATTERN = /<title[^>]*>\s*robot check|id=["']captchacharacters["']|\/errors\/validateCaptcha/i;
@@ -59,6 +59,35 @@ export function extractPdpPriceCents($) {
     }
   }
   return null;
+}
+
+export function extractEligibleAodAjaxOffer($, { onlyAmazon, limitCents }) {
+  const blocks = $('#aod-pinned-offer, #aod-offer').toArray();
+  const eligible = [];
+  for (const el of blocks) {
+    const block = $(el);
+    const offerId = block.find('input[name="items[0.base][offerListingId]"]').first().attr('value');
+    if (!offerId) continue;
+    const soldBy = block.find('[id="aod-offer-soldBy"]').first();
+    const sellerText = (soldBy.find('a[href*="seller="]').first().text() ||
+      soldBy.find('.a-col-right > span').first().text() ||
+      soldBy.find('.a-col-right').first().text() ||
+      soldBy.text() || '').replace(/\s+/g, ' ').trim();
+    const isAmazon = /^amazon\.com\.br$/i.test(sellerText) || /vendido por\s*amazon\.com\.br/i.test(sellerText);
+    if (onlyAmazon && !isAmazon) continue;
+    const priceRaw = block.find('#aod-price-0 .a-offscreen, .a-price .a-offscreen').first().text();
+    const priceCents = cents(priceRaw);
+    if (!Number.isSafeInteger(priceCents) || priceCents <= 0 || priceCents > limitCents) continue;
+    eligible.push({
+      offerId,
+      precoNormalCentavos: priceCents,
+      vendedor: isAmazon ? 'Amazon.com.br' : (sellerText || 'Amazon'),
+      sellerId: isAmazon ? 'AMAZON_DIRECT' : 'ANY',
+      enviadoPor: isAmazon ? 'Amazon.com.br' : 'Amazon',
+    });
+  }
+  eligible.sort((a, b) => a.precoNormalCentavos - b.precoNormalCentavos);
+  return eligible[0] ?? null;
 }
 
 /**
@@ -361,8 +390,60 @@ export class AmazonPriorityWatcher {
 
     const sid = await readSessionId();
     let buyResult;
+    let activeOffer = knownEligibleOffer;
 
-    if (mustProbePdpFirst) {
+    const getWarmCsrf = async () => {
+      if (sessionHandle?.getCsrfToken) {
+        return sessionHandle.getCsrfToken({ force: false, signal, fallbackAsin: asin });
+      }
+      if (this.fallbackCsrf) return this.fallbackCsrf;
+      const pdpRes = await transport({ url: `/dp/${asin}?_=${Date.now()}`, method: 'GET', timeoutMs: 10000 });
+      const problem = classifyResponse(pdpRes);
+      if (problem) return { problem };
+      const tok = extractCsrf($load(String(pdpRes.html ?? '')));
+      if (tok) this.fallbackCsrf = tok;
+      return tok;
+    };
+
+    const probeViaPdp = this.pdpRefreshEvery > 0 && probeCount % this.pdpRefreshEvery === 0;
+    const useFastAodProbe = mustProbePdpFirst && !probeViaPdp && (probeCount % 3 !== 2);
+
+    if (useFastAodProbe) {
+      let aodRes;
+      try {
+        aodRes = await transport({
+          url: `/gp/product/ajax/ref=dp_aod_ALL_mbc?asin=${asin}&pc=dp&experienceId=aodAjaxMain&_=${Date.now()}`,
+          method: 'GET',
+          headers: { 'x-requested-with': 'XMLHttpRequest', accept: 'text/html,*/*' },
+          timeoutMs: 6000,
+        });
+      } catch (err) {
+        if (err?.name === 'AbortError' || /abort|timed? ?out/i.test(err?.message ?? '')) {
+          return { outcome: 'timeout', method: 'aod', httpStatus: null, responseUrl: null, htmlBytes: 0 };
+        }
+        throw err;
+      }
+      if (aodRes?.timedOut) return { outcome: 'timeout', method: 'aod', httpStatus: null, responseUrl: null, htmlBytes: 0 };
+      const aodMeta = { method: 'aod', httpStatus: aodRes?.status ?? null, responseUrl: String(aodRes?.url ?? ''), htmlBytes: String(aodRes?.html ?? '').length };
+      const problem = classifyResponse(aodRes);
+      if (problem) return { outcome: problem, ...aodMeta };
+      const $aod = $load(String(aodRes.html ?? ''));
+      const aodOffer = extractEligibleAodAjaxOffer($aod, { onlyAmazon, limitCents });
+      if (!aodOffer) {
+        return { outcome: 'out_of_stock', ...aodMeta };
+      }
+      activeOffer = aodOffer;
+      const token = await getWarmCsrf();
+      if (token && typeof token === 'object' && token.problem) return { outcome: token.problem, ...aodMeta };
+      const buyParams = buildHotBuyNowParams({
+        asin,
+        qty: quantity,
+        csrf: token || '',
+        offerId: aodOffer.offerId,
+        sessionId: sid,
+      });
+      buyResult = await sendBuyNow(buyParams.toString());
+    } else if (mustProbePdpFirst) {
       let pdpRes;
       try {
         pdpRes = await transport({
@@ -372,7 +453,7 @@ export class AmazonPriorityWatcher {
         });
       } catch (err) {
         if (err?.name === 'AbortError' || /abort|timed? ?out/i.test(err?.message ?? '')) {
-          return { outcome: 'timeout' };
+          return { outcome: 'timeout', method: 'pdp', httpStatus: null, responseUrl: null, htmlBytes: 0 };
         }
         throw err;
       }
@@ -400,23 +481,13 @@ export class AmazonPriorityWatcher {
       this.ineligibleBuyBoxByAsin.set(asin, false);
       buyResult = await sendBuyNow(pdpForm.params.toString());
     } else {
-      let token = '';
-      if (sessionHandle?.getCsrfToken) {
-        token = await sessionHandle.getCsrfToken({ force: false, signal, fallbackAsin: asin });
-      } else if (this.fallbackCsrf) {
-        token = this.fallbackCsrf;
-      } else {
-        const pdpRes = await transport({ url: `/dp/${asin}?_=${Date.now()}`, method: 'GET', timeoutMs: 10000 });
-        const problem = classifyResponse(pdpRes);
-        if (problem) return { outcome: problem };
-        token = extractCsrf($load(String(pdpRes.html ?? '')));
-        if (token) this.fallbackCsrf = token;
-      }
+      const token = await getWarmCsrf();
+      if (token && typeof token === 'object' && token.problem) return { outcome: token.problem };
       const buyParams = buildHotBuyNowParams({
         asin,
         qty: quantity,
-        csrf: token,
-        offerId: knownEligibleOffer?.offerId ?? null,
+        csrf: token || '',
+        offerId: activeOffer?.offerId ?? null,
         sessionId: sid,
       });
       buyResult = await sendBuyNow(buyParams.toString());
@@ -487,16 +558,16 @@ export class AmazonPriorityWatcher {
 
     const derivedUnitCents = Number.isSafeInteger(review.subtotalCents) && review.subtotalCents > 0 && review.subtotalCents % quantity === 0
       ? review.subtotalCents / quantity
-      : (knownEligibleOffer?.precoNormalCentavos ?? null);
+      : (activeOffer?.precoNormalCentavos ?? null);
 
     const priorityItem = {
       productId: product.id,
       itemId: asin,
       name: product.title || product.name || asin,
-      offerId: knownEligibleOffer?.offerId ?? null,
-      sellerId: onlyAmazon ? 'AMAZON_DIRECT' : (knownEligibleOffer?.sellerId ?? review.sellerId ?? 'ANY'),
-      seller: onlyAmazon ? 'Amazon.com.br' : (review.seller || knownEligibleOffer?.vendedor || 'Amazon'),
-      shippedBy: onlyAmazon ? 'Amazon.com.br' : (knownEligibleOffer?.enviadoPor || 'Amazon'),
+      offerId: activeOffer?.offerId ?? null,
+      sellerId: onlyAmazon ? 'AMAZON_DIRECT' : (activeOffer?.sellerId ?? review.sellerId ?? 'ANY'),
+      seller: onlyAmazon ? 'Amazon.com.br' : (review.seller || activeOffer?.vendedor || 'Amazon'),
+      shippedBy: onlyAmazon ? 'Amazon.com.br' : (activeOffer?.enviadoPor || 'Amazon'),
       quantity,
       requestedQuantity: quantity,
       limitCents,

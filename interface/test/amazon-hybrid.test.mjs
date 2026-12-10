@@ -456,9 +456,9 @@ test('PurchaseManager Attack Window retries transient errors with progressive ba
     }],
   };
 
-  // Verifica cálculo de backoff (progressivo até 45s e 45s imediato em HTTP 503)
-  assert.equal(computeAmazonRetryDelayMs(1, new AmazonTransientPurchaseError('OUT_OF_STOCK', 'sem estoque'), { jitter: 0 }), 1000);
-  assert.equal(computeAmazonRetryDelayMs(8, new AmazonTransientPurchaseError('OUT_OF_STOCK', 'sem estoque'), { jitter: 0 }), 45000);
+  // Verifica cálculo de backoff (ritmo quente de 600ms nas primeiras tentativas, progressivo até 35s e 45s imediato em HTTP 503)
+  assert.equal(computeAmazonRetryDelayMs(1, new AmazonTransientPurchaseError('OUT_OF_STOCK', 'sem estoque'), { jitter: 0 }), 600);
+  assert.equal(computeAmazonRetryDelayMs(9, new AmazonTransientPurchaseError('OUT_OF_STOCK', 'sem estoque'), { jitter: 0 }), 35000);
   assert.equal(computeAmazonRetryDelayMs(1, new AmazonTransientPurchaseError('HTTP_503', 'HTTP 503', { status: 503 }), { jitter: 0 }), 45000);
   assert.equal(isTransientAmazonPreFinalizationError(Object.assign(new Error('Captcha'), { code: 'CAPTCHA' })), false);
 
@@ -498,7 +498,7 @@ test('PurchaseManager Attack Window retries transient errors with progressive ba
   assert.equal(gate.paused, false);
   assert.equal(attempts, 3);
   assert.equal(delays.length, 2);
-  assert.ok(delays[0] >= 850 && delays[0] <= 1150);
+  assert.ok(delays[0] >= 500 && delays[0] <= 700);
   assert.equal(delays[1], 45000);
   assert.equal(registry.purchaseOrders[0].status, 'CANCELLED');
   assert.equal(prod.auto, true);
@@ -1269,7 +1269,8 @@ test('PurchaseManager suppresses immediate AOD re-trigger after exhausting Amazo
   assert.equal(registry.purchaseOrders.length, 1);
   assert.equal(registry.purchaseOrders[0].status, 'CANCELLED');
 
-  // Mesmo produto + mesmo offerId no ciclo seguinte NÃO deve abrir 2ª janela
+  // Mesmo produto + offerId rotacionado no ciclo seguinte NÃO deve abrir 2ª janela
+  prod.amazonOffers[0].offerId = 'oid-rotated-token-2';
   await manager.triggerAmazonProduct(prod);
   assert.equal(manager.task, null);
   assert.equal(registry.purchaseOrders.length, 1);
@@ -1281,11 +1282,79 @@ test('PurchaseManager suppresses immediate AOD re-trigger after exhausting Amazo
   await manager.task;
   assert.equal(registry.purchaseOrders.length, 2);
   assert.equal(runnerCalls, 4);
+});
 
-  // Também libera se o offerId mudar para uma oferta nova
-  prod.amazonOffers[0].offerId = 'oid-fresh-2';
-  await manager.triggerAmazonProduct(prod);
-  await manager.task;
-  assert.equal(registry.purchaseOrders.length, 3);
-  assert.equal(runnerCalls, 6);
+test('AmazonPriorityWatcher probes lightweight AOD Ajax for ineligible-3p products and fires Buy Now immediately on Amazon offer', async () => {
+  const settings = defaults();
+  settings.amazon.onlyAmazon = true;
+  settings.amazon.purchase.enabled = true;
+
+  const prod = {
+    id: 'amz-prio-aod-fast',
+    store: 'amazon',
+    code: item.itemId,
+    url: `https://www.amazon.com.br/dp/${item.itemId}`,
+    name: 'Ditto 30 Anos',
+    auto: true,
+    priority: true,
+    target: 315,
+    quantity: 1,
+    eligible: false,
+    amazonOffers: [{
+      offerId: '3p-oid',
+      sellerId: 'A3CU2G2E0FYTMN',
+      vendedor: 'Level X TCG',
+      enviadoPor: 'Amazon',
+      categoria: 'TERCEIRO_ENVIO_AMAZON',
+      precoNormalCentavos: 49800,
+    }],
+  };
+  const warmSession = makeMockWarmSession();
+  const seenUrls = [];
+  let handedOff = null;
+
+  const httpClient = async ({ url, body }) => {
+    seenUrls.push(url);
+    if (url.startsWith('/gp/product/ajax/ref=dp_aod_ALL_mbc')) {
+      return {
+        status: 200,
+        url: `https://www.amazon.com.br${url}`,
+        html: `
+          <div id="aod-offer">
+            <input name="items[0.base][offerListingId]" value="fresh-aod-amazon-oid">
+            <div id="aod-offer-soldBy"><span class="a-col-right"><span>Amazon.com.br</span></span></div>
+            <div id="aod-price-0"><span class="a-offscreen">R$ 305,99</span></div>
+          </div>
+        `,
+      };
+    }
+    if (url === '/checkout/entry/buynow') {
+      const parsed = new URLSearchParams(String(body ?? ''));
+      assert.equal(parsed.get('offerListingID'), 'fresh-aod-amazon-oid');
+      return {
+        status: 200,
+        url: 'https://www.amazon.com.br/checkout/p/p-701-9999999-9999999/spc',
+        html: buildSpcHtml({ paymentText: 'Pagando com Pix', totalText: 'R$ 305,99' }).replaceAll('149,99', '305,99'),
+      };
+    }
+    throw new Error(`URL inesperada: ${url}`);
+  };
+
+  const watcher = new AmazonPriorityWatcher({
+    projectRoot,
+    warmSession,
+    getSettings: () => settings,
+    getProducts: () => [prod],
+    isAmazonRunning: () => true,
+    isPurchaseBusy: () => false,
+    isPurchaseProfileOpen: () => false,
+    onCheckoutOpened: async (payload) => { handedOff = payload; },
+    httpClient,
+  });
+
+  const tick = await watcher.probeOnce(prod);
+  assert.equal(tick.outcome, 'handoff');
+  assert.equal(handedOff.item.offerId, 'fresh-aod-amazon-oid');
+  assert.ok(seenUrls[0].startsWith('/gp/product/ajax/ref=dp_aod_ALL_mbc'));
+  assert.equal(seenUrls[1], '/checkout/entry/buynow');
 });

@@ -9,7 +9,7 @@ import { isCaptchaError } from './captcha-resolver.mjs';
 import { verifyPurchaseHistory } from './account-verification.mjs';
 
 export const AMAZON_ATTACK_MAX_ATTEMPTS = 10;
-export const AMAZON_ATTACK_BACKOFF_MS = [1000, 2000, 4000, 8000, 15000, 25000, 35000, 45000, 45000];
+export const AMAZON_ATTACK_BACKOFF_MS = [600, 600, 600, 1000, 2000, 5000, 10000, 20000, 35000];
 export const AMAZON_503_BACKOFF_MS = 45000;
 
 export function isTransientAmazonPreFinalizationError(error) {
@@ -58,13 +58,7 @@ export class PurchaseManager {
     if(!eligibleNow)this.exhaustedAmazonByProduct.delete(product.id);
   }
   isAmazonAodSuppressed(item){
-    const rec=this.exhaustedAmazonByProduct.get(item?.productId);
-    if(!rec)return false;
-    if(rec.offerId&&item?.offerId&&rec.offerId!==item.offerId){
-      this.exhaustedAmazonByProduct.delete(item.productId);
-      return false;
-    }
-    return true;
+    return this.exhaustedAmazonByProduct.has(item?.productId);
   }
   invalidateCycle(store){const previous=this.cycles.get(store);if(previous)previous.ok=false;}
   state(){return {busy:Boolean(this.task),error:this.failure??null,orders:this.registry.purchaseOrders.slice(-50)};}
@@ -183,7 +177,7 @@ export class PurchaseManager {
               result=await this.amazonRunner({
                 order:structuredClone(order),settings,projectRoot:this.projectRoot,dataDirectory:this.dataDirectory,
                 signal:this.controller.signal,stage,warmSession:this.amazonWarmSession,notify:notice=>this.notify(notice),
-                preOpenedCheckout:attempt===1?preOpenedCheckout:null,
+                preOpenedCheckout:attempt===1?preOpenedCheckout:null,attempt,
               });
               break;
             }catch(attemptError){

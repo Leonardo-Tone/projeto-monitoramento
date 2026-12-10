@@ -296,10 +296,11 @@ export async function runAmazonHybridPurchase({
   headlessMode = process.env.VIGIA_AMAZON_TESTE_HEADLESS,
   httpClient = null,
   preOpenedCheckout = null,
+  attempt = 1,
   hotHammer = 3,
   hotWindowMs = 1500,
   hotGapMs = 150,
-  hotTimeoutMs = 2500,
+  hotTimeoutMs = 5000,
 }) {
   const stopAtReview = headlessMode === '1';
   const parser = createAmazonCheckoutParser(projectRoot);
@@ -476,15 +477,17 @@ export async function runAmazonHybridPurchase({
       });
       opened = await hammerBuyNow(buyParams.toString());
 
-      // Se o token caiu (400/403) ou não abriu direto (ex.: token velho ou offerId expirado), tenta 1 leitura da PDP
-      if (!opened || opened.tokenInvalid) {
+      // Se o token caiu (400/403), não tinha offerId, ou na tentativa 1/3/6/9, faz 1 leitura da PDP filtrada
+      const shouldProbePdp = Boolean(opened?.tokenInvalid) || !item.offerId || attempt === 1 || attempt % 3 === 0;
+      if ((!opened || opened.tokenInvalid) && shouldProbePdp) {
         const prevToken = token;
         const wasTokenInvalid = Boolean(opened?.tokenInvalid);
         if (wasTokenInvalid) {
           sessionHandle?.dropCsrfToken?.();
           cachedCsrf = null;
         }
-        const pdp = await request(`/dp/${item.itemId}?th=1&psc=1&_=${Date.now()}`);
+        const merchantParam = item.sellerId === 'AMAZON_DIRECT' ? 'm=A1ZZFT5FULY4LN&' : '';
+        const pdp = await request(`/dp/${item.itemId}?${merchantParam}th=1&psc=1&_=${Date.now()}`);
         const $pdp = $load(pdp.html);
         const pdpForm = extractPdpBuyNowForm($pdp, item);
         const freshToken = pdpForm?.csrf || extractCsrf($pdp);
