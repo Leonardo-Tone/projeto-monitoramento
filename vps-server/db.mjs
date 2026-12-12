@@ -1,3 +1,4 @@
+import { createRastreioStore } from './rastreio.mjs';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
@@ -222,6 +223,7 @@ export function openDatabase(dbPath) {
 
   return {
     raw: db,
+    syncRastreio: createRastreioStore(db),
     close() {
       db.close();
     },

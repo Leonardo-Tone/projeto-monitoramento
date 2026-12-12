@@ -1,3 +1,4 @@
+import { serveRastreioRelease } from './rastreio.mjs';
 import { createServer } from 'node:http';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { createReadStream, readFileSync, statSync } from 'node:fs';
@@ -503,6 +504,18 @@ export function createVpsServer({
             device: result.device,
           });
           return sendJson(200, { ok: true, paired: true, device: result.device });
+        }
+
+        if (url.pathname.startsWith('/api/rastreio/')) {
+          if (session.deviceType !== 'desktop') return sendJson(403, { error: 'Apenas desktop.' });
+          if (req.method === 'POST' && url.pathname === '/api/rastreio/sync') {
+            const result = db.syncRastreio(session.user.id, await readJsonBody(req, 4096));
+            return result ? sendJson(200, result) : sendJson(400, { error: 'Preferências inválidas.' });
+          }
+          if (req.method === 'GET' && url.pathname.startsWith('/api/rastreio/updates/')) {
+            return serveRastreioRelease({ req, res, url, sendJson, releasesDir, session });
+          }
+          return sendJson(404, { error: 'Rota não encontrada.' });
         }
 
         const readReleaseManifest = (filename) => {
