@@ -46,10 +46,10 @@
     </header>
     <main>
       <div id="products-view">
-        <div class="page-heading"><div><h1>Monitor de produtos</h1><p>Preços e disponibilidade na Amazon e no Mercado Livre</p></div><button class="button primary" id="add-top"><span data-icon="plus"></span>Adicionar produto</button></div>
+        <div class="page-heading"><div><h1>Monitor de produtos</h1><p>Preços e disponibilidade na Amazon e no Mercado Livre</p></div><div class="product-add-action"><button class="button primary" id="add-top" aria-describedby="product-add-note"><span data-icon="plus"></span>Adicionar produto</button><small id="product-add-note" hidden></small></div></div>
         <section class="monitor-console" aria-label="Monitoramento">
           <div class="radar-display" aria-hidden="true"><span></span></div>
-          <section class="monitor-bar" aria-label="Controle de monitoramento"><div class="monitor-copy"><div><strong id="monitor-title">Tudo pronto para começar</strong><span class="badge neutral" id="monitor-state">Parado</span></div><p id="monitor-description">Defina suas regras e inicie o monitoramento das lojas.</p></div><button class="button dark" id="monitor-toggle"><span data-icon="play"></span><span>Iniciar monitoramento</span></button></section>
+          <section class="monitor-bar" aria-label="Controle de monitoramento"><div class="monitor-copy"><div><strong id="monitor-title">Tudo pronto para começar</strong><span class="badge neutral" id="monitor-state" role="status">Parado</span></div><p id="monitor-description">Defina suas regras e inicie o monitoramento das lojas.</p></div><button class="button dark" id="monitor-toggle"><span data-icon="play"></span><span>Iniciar monitoramento</span></button></section>
           <div id="shop-status" class="shop-statuses" aria-live="polite"></div>
           <section class="stats" aria-label="Resumo dos produtos">
             <section class="stats-store" aria-labelledby="stats-amazon-title">
@@ -57,8 +57,8 @@
               <dl class="stats-grid">
                 <div class="stat"><dt>Produtos no radar</dt><dd><strong id="stat-amazon-total">00</strong><small> / 10</small></dd></div>
                 <div class="stat stat-available"><dt>Disponíveis</dt><dd><strong id="stat-amazon-available">00</strong></dd></div>
-                <div class="stat"><dt>Alertas de disponibilidade</dt><dd><strong id="stat-amazon-alerts">00</strong></dd></div>
-                <div class="stat"><dt>Compra automática</dt><dd><strong id="stat-amazon-auto">00</strong></dd></div>
+                <div class="stat"><dt>Alertas configurados</dt><dd><strong id="stat-amazon-alerts">00</strong></dd></div>
+                <div class="stat"><dt>Produtos com auto-compra</dt><dd><strong id="stat-amazon-auto">00</strong></dd></div>
               </dl>
             </section>
             <section class="stats-store" aria-labelledby="stats-ml-title">
@@ -66,18 +66,18 @@
               <dl class="stats-grid">
                 <div class="stat"><dt>Produtos no radar</dt><dd><strong id="stat-ml-total">00</strong><small> / 10</small></dd></div>
                 <div class="stat stat-available"><dt>Disponíveis</dt><dd><strong id="stat-ml-available">00</strong></dd></div>
-                <div class="stat"><dt>Alertas de disponibilidade</dt><dd><strong id="stat-ml-alerts">00</strong></dd></div>
-                <div class="stat"><dt>Compra automática</dt><dd><strong id="stat-ml-auto">00</strong></dd></div>
+                <div class="stat"><dt>Alertas configurados</dt><dd><strong id="stat-ml-alerts">00</strong></dd></div>
+                <div class="stat"><dt>Produtos com auto-compra</dt><dd><strong id="stat-ml-auto">00</strong></dd></div>
               </dl>
             </section>
           </section>
         </section>
         <details id="purchase-panel" class="purchase-section purchase-panel">
-        <summary class="purchase-panel-summary"><span class="purchase-panel-icon" data-icon="qr"></span><span class="purchase-panel-copy"><span class="purchase-panel-title" id="purchases-title">Pedidos <span id="purchase-count" class="purchase-count">0</span></span><span id="purchase-summary-meta" class="purchase-panel-meta">Seu histórico de pedidos, em um só lugar.</span></span><span id="purchase-attention" class="purchase-attention" hidden></span><span class="purchase-chevron" data-icon="chevron"></span></summary>
+        <summary class="purchase-panel-summary"><span class="purchase-panel-icon" data-icon="qr"></span><span class="purchase-panel-copy"><span class="purchase-panel-title" id="purchases-title">Pedidos <span id="purchase-count" class="purchase-count">0</span></span><span id="purchase-summary-meta" class="purchase-panel-meta">Seu histórico de pedidos, em um só lugar.</span></span><span id="purchase-attention" class="purchase-attention" role="status" hidden></span><span class="purchase-chevron" data-icon="chevron"></span></summary>
           <div class="purchase-panel-body"><div class="purchase-panel-toolbar"><p id="purchase-status">Geração automática desativada.</p><button id="notification-test" class="button secondary"><span data-icon="bell"></span>Testar notificação</button></div><div id="purchase-orders" class="purchase-orders"></div><p id="notification-status" class="notification-status" role="status"></p></div>
         </details>
         <section class="products-section" aria-labelledby="products-heading">
-          <div class="section-heading"><button class="button secondary" id="global-history">Histórico global</button><div><h2 id="products-heading">Produtos monitorados <span id="total-badge">0</span></h2></div><span class="sample-note"><span data-icon="info"></span> Datas e horários de Brasília</span></div>
+          <div class="section-heading"><div><h2 id="products-heading">Produtos monitorados <span id="total-badge">0</span></h2></div><span class="sample-note"><span data-icon="info"></span> Datas e horários de Brasília</span><button class="button secondary" id="global-history">Histórico global</button></div>
           <div class="toolbar"><div class="store-tabs" role="tablist" aria-label="Filtrar por plataforma"><button class="store-tab active" id="tab-all" role="tab" aria-selected="true" data-store="all">Todas <span id="count-all">0</span></button><button class="store-tab" id="tab-amazon" role="tab" aria-selected="false" data-store="amazon"><b class="store-logo amazon">a</b> Amazon <span id="count-amazon">0/10</span></button><button class="store-tab" id="tab-ml" role="tab" aria-selected="false" data-store="ml"><b class="store-logo ml">m</b> Mercado Livre <span id="count-ml">0/10</span></button></div><label class="available-filter"><input id="available-only" type="checkbox"> Apenas disponíveis</label><label class="search"><span data-icon="search"></span><input id="search" type="search" placeholder="Buscar produto" aria-label="Buscar produto"></label></div>
           <div id="product-list" class="product-list">
             <section class="product-column" data-store="amazon" aria-label="Produtos da Amazon">

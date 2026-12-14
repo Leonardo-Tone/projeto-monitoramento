@@ -90,6 +90,9 @@ function mergePendingControlPatches(list){
   });
 }
 function applyState(next){
+  if(state?.auth?.user?.email!==next.auth?.user?.email){
+    currentStore='all';$('search').value='';$('available-only').checked=false;setTabs();
+  }
   if(next.token)token=next.token;
   state=next;products=mergePendingControlPatches(next.products);monitoring=next.running;serviceOutdated=!(next.apiVersion>=requiredApiVersion);connected=!serviceOutdated;
   for(const event of next.events??[]){
@@ -169,7 +172,7 @@ function productCard(p) {
   const status = p.error ? ['unknown','Leitura desatualizada'] : p.rawAvailable===true&&p.eligible===false ? ['unavailable','Fora do filtro'] : p.available === true ? ['available','Disponível'] : p.available === false ? ['unavailable','Indisponível'] : ['unknown',p.observation==='identity_mismatch'?'Oferta divergente':p.observation==='unknown_identity'?'Identidade não confirmada':p.lastCheckedAt?'Não observado':'Aguardando consulta'];
   const price = p.price === null ? '<div class="price empty">Preço não informado</div>' : `<div class="price"><small>R$</small>${money.format(p.price)}</div>`;
   return `<article class="product-card ${p.error?'has-error':''}" data-product="${escapeHtml(p.id)}" aria-label="${escapeHtml(displayName(p))}">
-    <div class="product-main"><div class="product-art ${escapeHtml(p.art)}">${p.imageUrl&&!isImageTemporarilyFailed(p.imageUrl)?`<img class="product-photo" src="${escapeHtml(p.imageUrl)}" alt="${escapeHtml(displayName(p))}" loading="lazy" decoding="async" referrerpolicy="no-referrer">`:''}${artwork(p.art)}</div><div class="product-info"><div class="product-tags"><span class="store-name ${p.store==='amazon'?'amazon':'ml'}">${storeNames[p.store]}</span><span class="sku">${escapeHtml(p.code)}</span>${p.pendingEdit?'<span class="sample-label">Alteração salva · próximo ciclo</span>':''}${p.sample?'<span class="sample-label">EXEMPLO</span>':''}</div><h3 class="product-title" title="${escapeHtml(displayName(p))}">${escapeHtml(displayName(p))}</h3><div class="seller-info"><span>${svg('shop')}Vendido por <strong>${escapeHtml(p.seller)}</strong></span><span>${svg('truck')}Entregue por <strong>${escapeHtml(p.delivery)}</strong></span>${p.store==='ml'?`<span class="reputation-label">Reputação: <strong>${escapeHtml(reputationLabel(p))}</strong></span>`:''}</div><div class="last-check">${svg('clock')}<span>Último monitoramento: <strong>${escapeHtml(formatTime(p.lastCheckedAt))}</strong></span>${p.error?'<span class="stale-tag">Desatualizado</span>':''}${p.eligibilityReason?`<span class="eligibility-note">${escapeHtml(p.eligibilityReason)}</span>`:''}</div>${p.error?`<div class="product-error">Tentativa em ${escapeHtml(formatTime(p.lastAttemptAt))}: ${escapeHtml(p.error)}</div>`:''}</div><div class="price-area">${price}<div class="freight-note">Preço sem frete · ${p.freight==null?'frete não informado':'frete R$ '+money.format(p.freight)}</div><span class="badge ${status[0]}"><i class="status-dot ${p.available===true?'green':''}"></i>${status[1]}</span></div><div class="product-actions">${p.url?`<a class="icon-button" href="${escapeHtml(p.url)}" target="_blank" rel="noopener noreferrer" aria-label="Abrir ${escapeHtml(displayName(p))} na loja" title="Abrir na loja">${svg('external')}</a>`:''}<button class="icon-button" data-action="history" data-id="${escapeHtml(p.id)}" title="Histórico de disponibilidade" aria-label="Histórico de disponibilidade de ${escapeHtml(displayName(p))}">${svg('clock')}</button><button class="icon-button" ${productEditLocked()?'disabled':''} data-action="edit" data-id="${escapeHtml(p.id)}" aria-label="Editar ${escapeHtml(displayName(p))}" title="Editar produto">${svg('edit')}</button><button class="icon-button delete-button" ${isLocked()?'disabled':''} data-action="remove" data-id="${escapeHtml(p.id)}" aria-label="Remover ${escapeHtml(displayName(p))}" title="Remover produto">${svg('trash')}</button></div></div>
+    <div class="product-main"><div class="product-art ${escapeHtml(p.art)}">${p.imageUrl&&!isImageTemporarilyFailed(p.imageUrl)?`<img class="product-photo" src="${escapeHtml(p.imageUrl)}" alt="${escapeHtml(displayName(p))}" loading="lazy" decoding="async" referrerpolicy="no-referrer">`:''}${artwork(p.art)}</div><div class="product-info"><div class="product-tags"><span class="store-name ${p.store==='amazon'?'amazon':'ml'}">${storeNames[p.store]}</span><span class="sku">${escapeHtml(p.code)}</span>${p.pendingEdit?'<span class="sample-label">Alteração salva · próximo ciclo</span>':''}${p.sample?'<span class="sample-label">EXEMPLO</span>':''}</div><h3 class="product-title" title="${escapeHtml(displayName(p))}">${escapeHtml(displayName(p))}</h3><div class="seller-info"><span>${svg('shop')}Vendido por <strong>${escapeHtml(p.seller)}</strong></span><span>${svg('truck')}Entregue por <strong>${escapeHtml(p.delivery)}</strong></span>${p.store==='ml'?`<span class="reputation-label">Reputação: <strong>${escapeHtml(reputationLabel(p))}</strong></span>`:''}</div><div class="last-check">${svg('clock')}<span>Último monitoramento: <strong>${escapeHtml(formatTime(p.lastCheckedAt))}</strong></span>${p.error?'<span class="stale-tag">Desatualizado</span>':''}${p.eligibilityReason?`<span class="eligibility-note">${escapeHtml(p.eligibilityReason)}</span>`:''}</div>${p.error?`<div class="product-error">Tentativa em ${escapeHtml(formatTime(p.lastAttemptAt))}: ${escapeHtml(p.error)}</div>`:''}</div><div class="price-area">${price}<div class="freight-note">Preço sem frete · ${p.freight==null?'frete não informado':'frete R$ '+money.format(p.freight)}</div><span class="badge ${status[0]}"><i class="status-dot ${status[0]==='available'?'green':''}"></i>${status[1]}</span></div><div class="product-actions">${p.url?`<a class="icon-button" href="${escapeHtml(p.url)}" target="_blank" rel="noopener noreferrer" aria-label="Abrir ${escapeHtml(displayName(p))} na loja" title="Abrir na loja">${svg('external')}</a>`:''}<button class="icon-button" data-action="history" data-id="${escapeHtml(p.id)}" title="Histórico de disponibilidade" aria-label="Histórico de disponibilidade de ${escapeHtml(displayName(p))}">${svg('clock')}</button><button class="icon-button" ${productEditLocked()?'disabled':''} data-action="edit" data-id="${escapeHtml(p.id)}" aria-label="Editar ${escapeHtml(displayName(p))}" title="Editar produto">${svg('edit')}</button><button class="icon-button delete-button" ${isLocked()?'disabled':''} data-action="remove" data-id="${escapeHtml(p.id)}" aria-label="Remover ${escapeHtml(displayName(p))}" title="Remover produto">${svg('trash')}</button></div></div>
     <div class="product-controls">${switchControl(p,'alert','Alerta de disponibilidade','bell')}<span class="controls-divider"></span><label class="quantity-control">Quantidade<input class="quantity-input" type="number" min="1" max="100" step="1" data-action="quantity" data-id="${escapeHtml(p.id)}" value="${p.quantity??1}" ${productEditLocked()?'disabled':''} aria-label="Quantidade desejada para ${escapeHtml(displayName(p))}"></label><label class="target-control">Limite por unidade<span class="target-wrap"><span>R$</span><input class="target-input" ${productEditLocked()?'disabled':''} inputmode="decimal" maxlength="15" placeholder="Sem limite" data-action="target" data-id="${escapeHtml(p.id)}" value="${p.target===null?'':money.format(p.target)}" aria-label="Preço limite para ${escapeHtml(displayName(p))}"></span></label><span class="controls-divider"></span>${switchControl(p,'auto','Comprar automaticamente','bolt')}</div>
   </article>`;
 }
@@ -187,8 +190,12 @@ function updateStats(){
     for(const [metric,count] of Object.entries(counts))$('stat-'+store+'-'+metric).textContent=String(count).padStart(2,'0');
     $('count-'+store).textContent=counts.total+'/10';
   }
-  $('add-top').disabled=!connected||busy||monitoring||products.length>=20;
-  $('empty-add').disabled=!connected||busy||isLocked();
+  const addBlocked=!connected||busy||isLocked()||products.length>=20;
+  $('add-top').disabled=addBlocked;
+  $('empty-add').disabled=addBlocked;
+  const addNote=$('product-add-note');
+  addNote.textContent=!connected?'Conecte o serviço local para adicionar produtos.':isLocked()?'Encerre o monitoramento ou aguarde a compra em andamento para adicionar produtos.':products.length>=20?'Limite de 20 produtos atingido.':busy?'Aguarde a operação em andamento.':'';
+  addNote.hidden=!addNote.textContent;
   $('monitor-toggle').disabled=!connected||busy||(!monitoring&&!products.length);
   $('notification-test').disabled=!connected||busy;
   for(const id of [...amazonPurchaseFields,'amazon-only','ml-reputation-required','ml-leader-required','save-settings','purchase-enabled','purchase-payment-method','purchase-card-last-four','purchase-free-shipping','purchase-max-shipping','purchase-include-shipping'])$(id).disabled=!connected||busy||isLocked();
@@ -257,7 +264,7 @@ function updateAccounts(){
     status.innerHTML=`<span class="status-dot ${preparing?'green':''}"></span> ${preparing?'Perfil aberto · faça login':'Login não verificado'}`;
   });
 }
-function setTabs(){document.querySelectorAll('.store-tab').forEach(b=>{const selected=b.dataset.store===currentStore;b.classList.toggle('active',selected);b.setAttribute('aria-selected',String(selected));b.tabIndex=selected?0:-1;});}
+function setTabs(){document.querySelectorAll('#products-view .store-tab[data-store]').forEach(b=>{const selected=b.dataset.store===currentStore;b.classList.toggle('active',selected);b.setAttribute('aria-selected',String(selected));b.tabIndex=selected?0:-1;});}
 function updateProductStore(){
   let store=null;
   try { store=detectProductStore(new URL($('product-url').value.trim())); } catch {}
@@ -292,7 +299,7 @@ document.querySelectorAll('dialog').forEach(d=>d.addEventListener('click',e=>{if
   $('settings-dialog').showModal();
   document.querySelector('.settings-platforms .settings-tab.active').focus();
 }));
-$('nav-products').addEventListener('click',()=>{currentStore='all';$('search').value='';setTabs();render();setView('products');});
+$('nav-products').addEventListener('click',()=>setView('products'));
 $('brand-home')?.addEventListener('click',e=>{e.preventDefault();setView('products');});
 $('nav-devices')?.addEventListener('click',()=>{setView('devices');});
 $('nav-admin')?.addEventListener('click',()=>{setView('admin');});
@@ -306,13 +313,13 @@ function animateProductList(direction){
   void list.offsetWidth;
   list.classList.add(direction>=0?'anim-from-right':'anim-from-left');
 }
-document.querySelectorAll('.store-tab').forEach(b=>b.addEventListener('click',()=>{
+document.querySelectorAll('#products-view .store-tab[data-store]').forEach(b=>b.addEventListener('click',()=>{
   const nextStore=b.dataset.store;
   if(nextStore===currentStore)return;
   const dir=(STORE_TAB_ORDER[nextStore]??0)-(STORE_TAB_ORDER[currentStore]??0);
   currentStore=nextStore;setTabs();render();animateProductList(dir);
 }));
-document.querySelector('.store-tabs').addEventListener('keydown',e=>{const tabs=[...document.querySelectorAll('.store-tab')],i=tabs.indexOf(document.activeElement);if(i<0||!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;e.preventDefault();tabs[e.key==='Home'?0:e.key==='End'?tabs.length-1:(i+(e.key==='ArrowRight'?1:-1)+tabs.length)%tabs.length].click();document.querySelector('.store-tab.active').focus();});
+document.querySelector('#products-view .store-tabs').addEventListener('keydown',e=>{const tabs=[...document.querySelectorAll('#products-view .store-tab[data-store]')],i=tabs.indexOf(document.activeElement);if(i<0||!['ArrowLeft','ArrowRight','Home','End'].includes(e.key))return;e.preventDefault();tabs[e.key==='Home'?0:e.key==='End'?tabs.length-1:(i+(e.key==='ArrowRight'?1:-1)+tabs.length)%tabs.length].click();document.querySelector('#products-view .store-tab.active').focus();});
 $('available-only').addEventListener('change',render);
 $('search').addEventListener('input',render);$('product-url').addEventListener('input',updateProductStore);
 $('product-form').addEventListener('submit',async e=>{
@@ -679,8 +686,12 @@ function renderPurchases(){
   const enabled=['amazon','ml'].filter(store=>state?.settings?.[store]?.purchase?.enabled).map(store=>storeNames[store]);
   $('purchase-status').textContent=waiting?waiting.message:purchase?.busy?'Preparando um pedido no perfil Compra.':enabled.length?'Compra automática ativa em '+enabled.join(' e ')+'.':'Compra automática desativada.';
   $('purchase-count').textContent=String(orders.length);
-  $('purchase-summary-meta').textContent=orders.length?'Expanda para consultar valores, produtos e códigos Pix.':'Seu histórico de pedidos, em um só lugar.';
-  const attention=$('purchase-attention');attention.hidden=!pending&&!purchase?.busy;attention.textContent=pending?`${pending} Pix ${pending===1?'pendente':'pendentes'}`:waiting?'Verificação necessária':'Preparando compra';
+  $('purchase-summary-meta').textContent=orders.length?'Consulte pedidos, pagamentos e ações pendentes.':'Os pedidos gerados pelo Vigia aparecerão aqui.';
+  const review=orders.filter(o=>['UNCERTAIN','BLOCKED'].includes(o.status)).length;
+  const attention=$('purchase-attention');
+  const attentionText=waiting?'Verificação necessária':pending?`${pending} Pix ${pending===1?'pendente':'pendentes'}`:review?`${review} ${review===1?'pedido a revisar':'pedidos a revisar'}`:purchase?.busy?'Preparando compra':'';
+  attention.hidden=!attentionText;
+  if(attention.textContent!==attentionText)attention.textContent=attentionText;
   const markup=orders.length?orders.slice().reverse().map(purchaseOrderMarkup).join(''):'<div class="purchase-empty">'+svg('qr')+'<div><strong>Nenhum pedido por enquanto</strong><p>Os pedidos e seus pagamentos aparecerão aqui.</p></div></div>';
   if(markup!==purchasesMarkup){
     const list=$('purchase-orders'),scroll=list.scrollTop,open=new Set([...list.querySelectorAll('details[data-purchase-order][open]')].map(d=>d.dataset.purchaseOrder));
@@ -703,7 +714,7 @@ async function refresh(){
     const next=await api('state');
     if(revision===desktopPrefsRevision)applyState(next);
   }
-  catch{connected=false;updateStats();updateMonitor();syncAdminControls();}
+  catch{connected=false;updateStats();updateMonitor();updateAuth();syncAdminControls();}
 }
 hydrateIcons();setTabs();render();updateMonitor();
 if(location.protocol==='file:'){toast('Para usar o monitoramento real, abra o Vigia pelo aplicativo.');}
@@ -802,7 +813,7 @@ function setView(view) {
           ? 'Testes do navegador'
           : 'Produtos';
   }
-  window.scrollTo({ top: 0, behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
+  if(changed)window.scrollTo({ top: 0, behavior: 'instant' });
   if (next === 'devices') {
     void loadPairedDevices();
   } else {
@@ -960,8 +971,12 @@ function updateAuth() {
 
   const syncNote = $('storage-sync-note');
   if (syncNote) {
-    const synced = Boolean(auth?.enabled && auth.authenticated && !auth.offlineMode);
-    syncNote.innerHTML = `<span class="status-dot ${synced ? 'green' : ''}"></span> ${synced ? 'Sincronizado automaticamente' : 'Salvo localmente'}`;
+    const syncActive=Boolean(auth?.enabled && auth.authenticated);
+    const synced=syncActive&&!auth.offlineMode&&auth.syncStatus==='synced';
+    const syncLabel=!connected?'Serviço local desconectado':!syncActive?'Armazenamento local':auth.offlineMode||auth.syncStatus==='offline'?'Offline · dados locais':auth.syncStatus==='error'?'Falha de sincronização':auth.syncStatus==='syncing'?'Sincronizando…':synced?'Sincronizado':'Sincronização ainda não confirmada';
+    const syncMarkup=`<span class="status-dot ${synced&&connected?'green':''}"></span> ${syncLabel}`;
+    if(syncNote.innerHTML!==syncMarkup)syncNote.innerHTML=syncMarkup;
+    syncNote.title=auth?.lastSyncError||(auth?.lastSyncedAt?`Última sincronização: ${formatTime(auth.lastSyncedAt)}`:'');
   }
 
   const isAdmin = canAccessAdmin(auth);
